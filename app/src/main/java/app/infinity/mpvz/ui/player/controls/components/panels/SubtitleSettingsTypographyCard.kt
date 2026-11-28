@@ -143,28 +143,34 @@ fun SubtitleSettingsTypographyCard(
       AssOverrideWarningBanner(viewModel = viewModel, preferences = preferences)
 
       val isBold by PlaybackSession.propBoolean["sub-bold"].collectAsState()
+      val prefBold by preferences.bold.collectAsState()
+      val currentBold = isBold ?: prefBold
       val isItalic by PlaybackSession.propBoolean["sub-italic"].collectAsState()
+      val prefItalic by preferences.italic.collectAsState()
+      val currentItalic = isItalic ?: prefItalic
       val mpvJustify by PlaybackSession.propString["sub-justify"].collectAsState()
+      val prefJustify by preferences.justification.collectAsState()
       val justify by remember {
-        derivedStateOf { SubtitleJustification.entries.first { it.value == mpvJustify } }
+        derivedStateOf { resolveSubtitleJustification(mpvJustify, prefJustify) }
       }
       val font by PlaybackSession.propString["sub-font"].collectAsState()
+      val prefFont by preferences.font.collectAsState()
+      val currentFont = font ?: prefFont
       val fontSize by PlaybackSession.propInt["sub-font-size"].collectAsState()
       val prefFontSize by preferences.fontSize.collectAsState()
       val currentFontSize = fontSize ?: prefFontSize
       val mpvBorderStyle by PlaybackSession.propString["sub-border-style"].collectAsState()
+      val prefBorderStyle by preferences.borderStyle.collectAsState()
       val borderStyle by remember {
-        derivedStateOf {
-          SubtitlesBorderStyle.entries.firstOrNull { it.value == mpvBorderStyle }
-            ?: SubtitlesBorderStyle.OutlineAndShadow
-        }
+        derivedStateOf { resolveSubtitleBorderStyle(mpvBorderStyle, prefBorderStyle) }
       }
       val borderSize by PlaybackSession.propInt["sub-outline-size"].collectAsState()
       val prefBorderSize by preferences.borderSize.collectAsState()
       val currentBorderSize = borderSize ?: prefBorderSize
       val shadowOffset by PlaybackSession.propInt["sub-shadow-offset"].collectAsState()
-      var localShadowOffset by remember(shadowOffset) {
-        mutableStateOf(shadowOffset ?: preferences.shadowOffset.get())
+      val prefShadowOffset by preferences.shadowOffset.collectAsState()
+      var localShadowOffset by remember(shadowOffset, prefShadowOffset) {
+        mutableStateOf(shadowOffset ?: prefShadowOffset)
       }
       Row(
         Modifier
@@ -174,7 +180,7 @@ fun SubtitleSettingsTypographyCard(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         IconToggleButton(
-          checked = isBold == true,
+          checked = currentBold,
           enabled = !ownsAny(boldOptions),
           onCheckedChange = {
             preferences.bold.set(it)
@@ -189,7 +195,7 @@ fun SubtitleSettingsTypographyCard(
           )
         }
         IconToggleButton(
-          checked = isItalic == true,
+          checked = currentItalic,
           enabled = !ownsAny(italicOptions),
           onCheckedChange = {
             preferences.italic.set(it)
@@ -248,7 +254,7 @@ fun SubtitleSettingsTypographyCard(
           modifier = Modifier.size(32.dp),
         )
         ExposedTextDropDownMenu(
-          selectedValue = font?.takeUnless { it == DEFAULT_SUBTITLE_FONT_FAMILY }.orEmpty().ifEmpty { "Default" },
+          selectedValue = currentFont.takeUnless { it == DEFAULT_SUBTITLE_FONT_FAMILY }.orEmpty().ifEmpty { "Default" },
           options = fonts.toImmutableList(),
           label = stringResource(R.string.player_sheets_sub_typography_font),
           onValueChangedEvent = {
@@ -365,3 +371,15 @@ enum class SubtitlesBorderStyle(
   OpaqueBox("opaque-box", R.string.player_sheets_subtitles_border_style_opaque_box),
   BackgroundBox("background-box", R.string.player_sheets_subtitles_border_style_background_box),
 }
+
+internal fun resolveSubtitleJustification(
+  mpvValue: String?,
+  fallback: SubtitleJustification = SubtitleJustification.Auto,
+): SubtitleJustification =
+  SubtitleJustification.entries.firstOrNull { it.value == mpvValue } ?: fallback
+
+internal fun resolveSubtitleBorderStyle(
+  mpvValue: String?,
+  fallback: SubtitlesBorderStyle = SubtitlesBorderStyle.OutlineAndShadow,
+): SubtitlesBorderStyle =
+  SubtitlesBorderStyle.entries.firstOrNull { it.value == mpvValue } ?: fallback

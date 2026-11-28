@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import app.infinity.mpvz.preferences.preference.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -91,7 +92,10 @@ fun SubtitlesMiscellaneousCard(modifier: Modifier = Modifier) {
           title = { Text(stringResource(R.string.player_sheets_sub_override_ass)) },
         )
         var scaleByWindow by remember {
-          mutableStateOf(PlaybackSession.getPropertyString("sub-scale-by-window") == "yes")
+          mutableStateOf(
+            PlaybackSession.getPropertyString("sub-scale-by-window")?.let { it == "yes" }
+              ?: preferences.scaleByWindow.get(),
+          )
         }
         SwitchPreference(
           scaleByWindow,
@@ -122,11 +126,15 @@ fun SubtitlesMiscellaneousCard(modifier: Modifier = Modifier) {
           summary = { Text(stringResource(R.string.player_sheets_sub_blend_with_video_summary)) },
         )
         val subScale by PlaybackSession.propFloat["sub-scale"].collectAsState()
+        val prefSubScale by preferences.subScale.collectAsState()
+        val currentSubScale = subScale ?: prefSubScale
         val subPos by PlaybackSession.propInt["sub-pos"].collectAsState()
+        val prefSubPos by preferences.subPos.collectAsState()
+        val currentSubPos = subPos ?: prefSubPos
         SliderItem(
           label = stringResource(R.string.player_sheets_sub_scale),
-          value = subScale ?: preferences.subScale.get(),
-          valueText = (subScale ?: preferences.subScale.get()).toFixed(2).toString(),
+          value = currentSubScale,
+          valueText = currentSubScale.toFixed(2).toString(),
           onChange = {
             preferences.subScale.set(it)
             PlaybackSession.setPropertyFloat("sub-scale", it)
@@ -142,8 +150,8 @@ fun SubtitlesMiscellaneousCard(modifier: Modifier = Modifier) {
         )
         SliderItem(
           label = stringResource(R.string.player_sheets_sub_position),
-          value = subPos ?: preferences.subPos.get(),
-          valueText = (subPos ?: preferences.subPos.get()).toString(),
+          value = currentSubPos,
+          valueText = currentSubPos.toString(),
           onChange = {
             preferences.subPos.set(it)
             applySubtitleLayout(it, preferences.overrideAssSubs.get())

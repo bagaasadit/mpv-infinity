@@ -45,7 +45,6 @@ import androidx.core.graphics.alpha
 import androidx.core.graphics.blue
 import androidx.core.graphics.green
 import androidx.core.graphics.red
-import androidx.core.graphics.toColorInt
 import app.infinity.mpvz.R
 import app.infinity.mpvz.preferences.SubtitlesPreferences
 import app.infinity.mpvz.preferences.preference.Preference
@@ -88,9 +87,20 @@ fun SubtitleSettingsColorsCard(
       AssOverrideWarningBanner(viewModel = viewModel, preferences = preferences)
 
       var currentColorType by remember { mutableStateOf(SubColorType.Text) }
-      var currentColor by remember { mutableIntStateOf(getCurrentMPVColor(currentColorType)) }
+      var currentColor by remember {
+        mutableIntStateOf(
+          resolveCurrentSubtitleColor(
+            PlaybackSession.getPropertyString(currentColorType.property),
+            currentColorType.preference(preferences).get(),
+          ),
+        )
+      }
       LaunchedEffect(currentColorType) {
-        currentColor = getCurrentMPVColor(currentColorType)
+        currentColor =
+          resolveCurrentSubtitleColor(
+            PlaybackSession.getPropertyString(currentColorType.property),
+            currentColorType.preference(preferences).get(),
+          )
       }
       val currentColorOptions = setOf(
         currentColorType.property,
@@ -127,7 +137,11 @@ fun SubtitleSettingsColorsCard(
           enabled = colorEditingEnabled,
           onClick = {
             resetColors(preferences, currentColorType)
-            currentColor = getCurrentMPVColor(currentColorType)
+            currentColor =
+              resolveCurrentSubtitleColor(
+                PlaybackSession.getPropertyString(currentColorType.property),
+                currentColorType.preference(preferences).get(),
+              )
           },
         ) {
           Row(
@@ -208,8 +222,24 @@ fun resetColors(
   PlaybackSession.setPropertyString(type.property.replace("sub-", "secondary-sub-"), hexColor)
 }
 
+internal fun parseSubtitleHexColor(raw: String?): Int? {
+  val trimmed = raw?.trim()?.takeIf { it.startsWith("#") } ?: return null
+  val hex = trimmed.substring(1)
+  if (!hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+  return when (hex.length) {
+    6 -> hex.toLongOrNull(16)?.let { (0xFF000000L or it).toInt() }
+    8 -> hex.toLongOrNull(16)?.toInt()
+    else -> null
+  }
+}
+
+internal fun resolveCurrentSubtitleColor(
+  rawMpvColor: String?,
+  fallbackColor: Int,
+): Int = parseSubtitleHexColor(rawMpvColor) ?: fallbackColor
+
 val getCurrentMPVColor: (SubColorType) -> Int = {
-  PlaybackSession.getPropertyString(it.property)?.uppercase()?.toColorInt() ?: 0xFFFFFFFF.toInt()
+  resolveCurrentSubtitleColor(PlaybackSession.getPropertyString(it.property), 0xFFFFFFFF.toInt())
 }
 
 @Composable
