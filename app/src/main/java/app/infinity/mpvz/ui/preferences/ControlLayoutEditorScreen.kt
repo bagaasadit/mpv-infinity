@@ -141,7 +141,8 @@ data class ControlLayoutEditorScreen(
             } catch (_: Exception) {
               null
             }
-          },
+          }
+          .distinct(),
       )
     }
 

@@ -11,17 +11,29 @@ package app.infinity.mpvz.utils.media
 
 import android.net.Uri
 import android.util.Log
+import app.infinity.mpvz.network.SharedHttpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import java.net.URI
 import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 object HttpUtils {
   private const val TAG = "HttpUtils"
-  private const val CONNECTION_TIMEOUT = 3000
-  private const val READ_TIMEOUT = 3000
+  private const val CONNECTION_TIMEOUT_MS = 3000L
+  private const val READ_TIMEOUT_MS = 3000L
+  private val httpClient: OkHttpClient by lazy {
+    SharedHttpClient.derive {
+      connectTimeout(CONNECTION_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+      readTimeout(READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    }
+  }
   internal val directMediaExtensions =
     setOf(
       "mp4",
@@ -68,25 +80,44 @@ object HttpUtils {
     val thumbnailUrl: String? = null,
   )
 
+  internal fun isYouTubeHost(rawHost: String?): Boolean {
+    val host = rawHost?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+    if (host.isEmpty()) return false
+    return host == "youtube.com" ||
+      host.endsWith(".youtube.com") ||
+      host == "youtube-nocookie.com" ||
+      host.endsWith(".youtube-nocookie.com") ||
+      host == "youtu.be"
+  }
+
+  internal fun parseHttpUriSchemeAndHost(url: String?): Pair<String, String>? {
+    val trimmed = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return null
+    val scheme = parsed.scheme?.lowercase(Locale.ROOT) ?: return null
+    if (scheme != "http" && scheme != "https") return null
+    val host = parsed.host?.takeIf { it.isNotBlank() } ?: return null
+    return scheme to host
+  }
+
   fun isYouTubeUrl(url: String?): Boolean {
-    if (url.isNullOrBlank()) return false
-    val lower = url.lowercase()
-    return lower.contains("youtube.com") || lower.contains("youtu.be")
+    val (_, host) = parseHttpUriSchemeAndHost(url) ?: return false
+    return isYouTubeHost(host)
   }
 
   fun isYouTubeUrl(uri: Uri?): Boolean {
     if (uri == null) return false
-    val host = uri.host?.lowercase().orEmpty()
-    return host.contains("youtube.com") || host == "youtu.be"
+    val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+    if (scheme != "http" && scheme != "https") return false
+    return isYouTubeHost(uri.host)
   }
 
   fun extractYouTubeVideoId(uri: Uri?): String? {
-    if (uri == null) return null
-    val host = uri.host?.lowercase().orEmpty()
+    if (uri == null || !isYouTubeUrl(uri)) return null
+    val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.').orEmpty()
     val path = uri.path.orEmpty()
     return when {
       host == "youtu.be" -> uri.pathSegments.firstOrNull()?.trim()
-      host.contains("youtube.com") -> {
+      isYouTubeHost(host) -> {
         when {
           path.contains("/watch") -> uri.getQueryParameter("v")?.trim()
           path.contains("/shorts/") -> uri.pathSegments.getOrNull(1)?.trim()
@@ -101,32 +132,33 @@ object HttpUtils {
 
   suspend fun fetchYouTubeMetadata(url: String): YouTubeMetadata? =
     withContext(Dispatchers.IO) {
-      var connection: HttpURLConnection? = null
+      if (!isYouTubeUrl(url)) return@withContext null
       try {
-        val oEmbedUrl = "https://www.youtube.com/oembed?url=" + java.net.URLEncoder.encode(url, "UTF-8") + "&format=json"
-        connection = URL(oEmbedUrl).openConnection() as HttpURLConnection
-        connection.requestMethod = "GET"
-        connection.connectTimeout = CONNECTION_TIMEOUT
-        connection.readTimeout = READ_TIMEOUT
-        connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-        connection.connect()
-
-        if (connection.responseCode == HttpURLConnection.HTTP_OK) {
-          val response = connection.inputStream.bufferedReader().use { it.readText() }
-          val json = org.json.JSONObject(response)
+        val oEmbedUrl =
+          "https://www.youtube.com/oembed?url=" + URLEncoder.encode(url, "UTF-8") + "&format=json"
+        val request =
+          Request
+            .Builder()
+            .url(oEmbedUrl)
+            .get()
+            .header("User-Agent", "mpvZero/1.0")
+            .build()
+        httpClient.newCall(request).execute().use { response ->
+          if (!response.isSuccessful) return@withContext null
+          val responseBody = response.body.string()
+          val json = org.json.JSONObject(responseBody)
           val title = json.optString("title").takeIf { it.isNotBlank() }
           val author = json.optString("author_name").takeIf { it.isNotBlank() }
           val thumbnail = json.optString("thumbnail_url").takeIf { it.isNotBlank() }
           if (title != null) {
-            return@withContext YouTubeMetadata(title = title, author = author, thumbnailUrl = thumbnail)
+            YouTubeMetadata(title = title, author = author, thumbnailUrl = thumbnail)
+          } else {
+            null
           }
         }
-        null
       } catch (e: Exception) {
-        Log.w(TAG, "Failed to fetch YouTube oEmbed metadata for $url: ${e.message}")
+        Log.w(TAG, "Failed to fetch YouTube oEmbed metadata: ${e.message}")
         null
-      } finally {
-        connection?.disconnect()
       }
     }
 
@@ -160,57 +192,75 @@ object HttpUtils {
       }
     }
 
-  private fun getFilenameFromHttpHeaders(url: String): String? {
-    var connection: HttpURLConnection? = null
-    try {
-      connection = URL(url).openConnection() as HttpURLConnection
-      connection.requestMethod = "HEAD"
-      connection.connectTimeout = CONNECTION_TIMEOUT
-      connection.readTimeout = READ_TIMEOUT
-      connection.setRequestProperty("User-Agent", "MpvInfinity/1.0")
-      connection.instanceFollowRedirects = true
-      connection.connect()
-
-      val responseCode = connection.responseCode
-      if (responseCode != HttpURLConnection.HTTP_OK && responseCode != HttpURLConnection.HTTP_PARTIAL) {
-        Log.w(TAG, "HTTP response: $responseCode")
+  internal fun getFilenameFromHttpHeaders(
+    url: String,
+    client: OkHttpClient = httpClient,
+  ): String? {
+    val parsedUrl = url.toHttpUrlOrNull() ?: return null
+    return try {
+      val headRequest =
+        Request
+          .Builder()
+          .url(parsedUrl)
+          .head()
+          .header("User-Agent", "mpvZero/1.0")
+          .build()
+      client.newCall(headRequest).execute().use { response ->
+        if (response.isSuccessful) {
+          extractFilenameFromResponse(response)?.let { return it }
+        }
+        val shouldRetryWithRangeGet = !response.isSuccessful || response.code == 405 || response.code == 501
+        if (!shouldRetryWithRangeGet) return null
       }
 
-      connection.getHeaderField("Content-Disposition")?.let {
-        parseContentDisposition(it)?.let { filename -> return filename }
+      val getRequest =
+        Request
+          .Builder()
+          .url(parsedUrl)
+          .get()
+          .header("User-Agent", "mpvZero/1.0")
+          .header("Range", "bytes=0-0")
+          .build()
+      client.newCall(getRequest).execute().use { response ->
+        if (!response.isSuccessful) {
+          Log.w(TAG, "HTTP response: ${response.code}")
+          return null
+        }
+        extractFilenameFromResponse(response)
       }
-
-      connection.getHeaderField("Content-Location")?.let {
-        return extractFilenameFromUrlPath(Uri.parse(it))
-      }
-
-      return null
-    } catch (e: IOException) {
-      Log.e(TAG, "IO error: ${e.message}")
-      return null
     } catch (e: Exception) {
-      Log.e(TAG, "Error: ${e.message}")
-      return null
-    } finally {
-      connection?.disconnect()
+      Log.e(TAG, "Error resolving filename headers: ${e.message}")
+      null
     }
   }
 
-  private fun parseContentDisposition(contentDisposition: String): String? {
+  private fun extractFilenameFromResponse(response: Response): String? {
+    response.header("Content-Disposition")?.let { header ->
+      parseContentDisposition(header)?.let { filename -> return filename }
+    }
+    response.header("Content-Location")?.let { location ->
+      return extractFilenameFromUrlPath(Uri.parse(location))
+    }
+    return null
+  }
+
+  internal fun parseContentDisposition(contentDisposition: String): String? {
     try {
       val filenameStarPattern = Regex("""filename\*=(?:UTF-8|utf-8)?''?"?([^";\r\n]+)"?""", RegexOption.IGNORE_CASE)
       filenameStarPattern.find(contentDisposition)?.let { match ->
         val encodedFilename = match.groupValues[1]
-        return try {
-          URLDecoder.decode(encodedFilename, "UTF-8")
-        } catch (e: Exception) {
-          encodedFilename
-        }
+        val decoded =
+          try {
+            URLDecoder.decode(encodedFilename, "UTF-8")
+          } catch (_: Exception) {
+            encodedFilename
+          }
+        sanitizeDispositionFilename(decoded)?.let { return it }
       }
 
       val filenamePattern = Regex("""filename="?([^";\r\n]+)"?""", RegexOption.IGNORE_CASE)
       filenamePattern.find(contentDisposition)?.let { match ->
-        return match.groupValues[1].trim()
+        sanitizeDispositionFilename(match.groupValues[1])?.let { return it }
       }
 
       return null
@@ -218,6 +268,15 @@ object HttpUtils {
       Log.e(TAG, "Error parsing Content-Disposition: ${e.message}")
       return null
     }
+  }
+
+  private fun sanitizeDispositionFilename(rawName: String): String? {
+    val leaf =
+      rawName
+        .substringAfterLast('/')
+        .substringAfterLast('\\')
+        .trim()
+    return leaf.takeIf { it.isNotEmpty() && it != "." && it != ".." }
   }
 
   private fun extractFilenameFromUrlPath(uri: Uri): String {

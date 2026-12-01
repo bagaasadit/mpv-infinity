@@ -592,7 +592,11 @@ fun GestureHandler(
                       // Native Media3 applies speed synchronously; update it and the feedback
                       // overlay immediately instead of waiting behind a ramp.
                       val startSpeed = originalSpeed
-                      val targetSpeed = 2f
+                      val targetSpeed =
+                        multipleSpeedGesture
+                          .takeIf { it.isFinite() && it > 0f }
+                          ?.coerceIn(0.25f, 8f)
+                          ?: 2f
                       if (viewModel.isNativeEngineActive()) {
                         viewModel.setPlaybackSpeed(targetSpeed)
                       } else {
@@ -1310,7 +1314,12 @@ fun GestureHandler(
                       } else {
                         duration?.toFloat() ?: 0f
                       }
-                      val clampedPosition = targetPosition.coerceAtMost(maxDuration)
+                      val clampedPosition =
+                        if (maxDuration > 0f && maxDuration.isFinite()) {
+                          targetPosition.coerceAtMost(maxDuration)
+                        } else {
+                          targetPosition
+                        }
                       pendingSeekPosition = clampedPosition
                       viewModel.seekPreviewTo(clampedPosition)
 

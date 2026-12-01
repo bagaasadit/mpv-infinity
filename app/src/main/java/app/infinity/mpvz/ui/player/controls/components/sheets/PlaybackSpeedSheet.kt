@@ -149,7 +149,10 @@ fun PlaybackSpeedSheet(
           contentPadding = PaddingValues(end = MaterialTheme.spacing.small),
           horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.small),
         ) {
-          items(speedPresets, key = { it }) { presetSpeed ->
+          items(
+            items = speedPresets.filter(Float::isFinite).distinct(),
+            key = { it },
+          ) { presetSpeed ->
             val isDefault = defaultPresets.any { kotlin.math.abs(it - presetSpeed) < 0.001f }
 
             FilterChip(

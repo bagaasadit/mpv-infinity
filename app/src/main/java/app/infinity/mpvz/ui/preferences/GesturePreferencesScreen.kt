@@ -472,24 +472,11 @@ object GesturePreferencesScreen : Screen {
                 ).map { it.keyCode }.toImmutableList()
               FooterPreference(
                 summary = {
-                  var annotatedString =
-                    buildAnnotatedString {
-                      append(stringResource(R.string.pref_gesture_double_tap_custom_info))
+                  val infoText = stringResource(R.string.pref_gesture_double_tap_custom_info)
+                  val annotatedString =
+                    remember(infoText, doubleTapKeyCodes) {
+                      highlightKeyCodes(infoText, doubleTapKeyCodes)
                     }
-
-                  doubleTapKeyCodes.forEach { keyCode ->
-                    annotatedString =
-                      buildAnnotatedString {
-                        val startIndex = annotatedString.indexOf(keyCode)
-                        val endIndex = startIndex + keyCode.length
-                        append(annotatedString)
-                        addStyle(
-                          style = SpanStyle(fontWeight = FontWeight.Bold),
-                          start = startIndex,
-                          end = endIndex,
-                        )
-                      }
-                  }
 
                   Text(
                     text = annotatedString,
@@ -569,24 +556,11 @@ object GesturePreferencesScreen : Screen {
                 ).map { it.keyCode }.toImmutableList()
               FooterPreference(
                 summary = {
-                  var annotatedString =
-                    buildAnnotatedString {
-                      append(stringResource(R.string.pref_gesture_media_custom_info))
+                  val infoText = stringResource(R.string.pref_gesture_media_custom_info)
+                  val annotatedString =
+                    remember(infoText, mediaKeyCodes) {
+                      highlightKeyCodes(infoText, mediaKeyCodes)
                     }
-
-                  mediaKeyCodes.forEach { keyCode ->
-                    annotatedString =
-                      buildAnnotatedString {
-                        val startIndex = annotatedString.indexOf(keyCode)
-                        val endIndex = startIndex + keyCode.length
-                        append(annotatedString)
-                        addStyle(
-                          style = SpanStyle(fontWeight = FontWeight.Bold),
-                          start = startIndex,
-                          end = endIndex,
-                        )
-                      }
-                  }
 
                   Text(
                     text = annotatedString,
@@ -605,6 +579,28 @@ object GesturePreferencesScreen : Screen {
 }
 
 private val holdSpeedBoostValues = listOf(0.5f, 1f, 1.5f, 2f, 2.5f, 3f, 3.5f, 4f, 5f, 6f, 7f, 8f)
+
+private fun highlightKeyCodes(
+  text: String,
+  keyCodes: List<String>,
+): AnnotatedString =
+  buildAnnotatedString {
+    append(text)
+    keyCodes.forEach { keyCode ->
+      var searchFrom = 0
+      while (searchFrom < text.length) {
+        val startIndex = text.indexOf(keyCode, startIndex = searchFrom)
+        if (startIndex < 0) break
+        val endIndex = startIndex + keyCode.length
+        addStyle(
+          style = SpanStyle(fontWeight = FontWeight.Bold),
+          start = startIndex,
+          end = endIndex,
+        )
+        searchFrom = endIndex
+      }
+    }
+  }
 
 private fun snapHoldSpeedBoost(value: Float): Float =
   if (value < 0.25f) {

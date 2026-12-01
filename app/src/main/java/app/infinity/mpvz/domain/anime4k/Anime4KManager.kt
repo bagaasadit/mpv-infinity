@@ -10,6 +10,7 @@
 package app.infinity.mpvz.domain.anime4k
 
 import android.content.Context
+import app.infinity.mpvz.BuildConfig
 import java.io.File
 
 /**
@@ -22,6 +23,8 @@ class Anime4KManager(
   companion object {
     val BUILT_IN_SHADER_FILES: Set<String> = Anime4KShaderCatalog.requiredFileSet
     val DEFAULT_QUALITY = Quality.BALANCED
+    private const val SHADER_STAMP_FILENAME = ".anime4k-shader-version"
+    private const val SHADER_OPTIMIZER_VERSION = 1
 
     // GLSL tokens that require FP32 (highp) float precision. Passes containing any
     // of these (FSR EASU/RCAS, CNN convolutions, Denoise, Restore) are preserved in FP32
@@ -97,6 +100,7 @@ class Anime4KManager(
    * Initialize: copy shaders from assets to internal storage
    * This must be called and complete successfully before using getShaderChain()
    */
+  @Synchronized
   fun initialize(): Boolean {
     if (isInitialized) {
       return true
@@ -104,16 +108,23 @@ class Anime4KManager(
 
     return try {
       // Create shader directory
-      shaderDir = File(context.filesDir, Anime4KShaderCatalog.INSTALL_DIRECTORY)
-      if (!shaderDir!!.exists()) {
-        val created = shaderDir!!.mkdirs()
-        if (!created) {
-          return false
-        }
+      val targetDir = File(context.filesDir, Anime4KShaderCatalog.INSTALL_DIRECTORY)
+      shaderDir = targetDir
+      if (!targetDir.exists() && !targetDir.mkdirs()) {
+        return false
       }
 
-      // List and copy all shader files from assets.
-      // If any required file is missing/invalid, force-copy it.
+      val stampFile = File(targetDir, SHADER_STAMP_FILENAME)
+      val expectedStamp = "${BuildConfig.VERSION_CODE}:$SHADER_OPTIMIZER_VERSION"
+      val hasCurrentStamp =
+        stampFile.isFile && runCatching { stampFile.readText().trim() == expectedStamp }.getOrDefault(false)
+      if (hasCurrentStamp && hasAllRequiredShaders(targetDir)) {
+        removeLegacyFlatShaderCopies()
+        isInitialized = true
+        return true
+      }
+
+      // List and copy/optimize all shader files from assets when shaders are missing or updated.
       val shaderFiles =
         context.assets
           .list(Anime4KShaderCatalog.ASSET_DIRECTORY)
@@ -122,20 +133,18 @@ class Anime4KManager(
       for (fileName in shaderFiles) {
         val forceCopy = fileName in Anime4KShaderCatalog.requiredFileSet
         if (!copyShaderFromAssets(fileName, forceCopy = forceCopy)) {
+          stampFile.delete()
           return false
         }
       }
 
-      val missingRequiredFiles =
-        Anime4KShaderCatalog.requiredFiles.any { required ->
-          val file = File(shaderDir, required)
-          !file.exists() || file.length() <= 0L
-        }
-      if (missingRequiredFiles) {
+      if (!hasAllRequiredShaders(targetDir)) {
+        stampFile.delete()
         return false
       }
 
       removeLegacyFlatShaderCopies()
+      runCatching { stampFile.writeText(expectedStamp) }
 
       isInitialized = true
       true
@@ -144,6 +153,12 @@ class Anime4KManager(
       false
     }
   }
+
+  private fun hasAllRequiredShaders(directory: File): Boolean =
+    Anime4KShaderCatalog.requiredFiles.all { required ->
+      val file = File(directory, required)
+      file.exists() && file.length() > 0L
+    }
 
   private fun copyShaderFromAssets(
     fileName: String,

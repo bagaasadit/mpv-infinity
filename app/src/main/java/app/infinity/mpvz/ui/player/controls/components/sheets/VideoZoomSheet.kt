@@ -52,6 +52,8 @@ import app.infinity.mpvz.ui.icons.Icon
 import app.infinity.mpvz.ui.icons.Icons
 import app.infinity.mpvz.ui.theme.spacing
 import org.koin.compose.koinInject
+import java.util.Locale
+import kotlin.math.pow
 
 @Composable
 fun VideoZoomSheet(
@@ -66,17 +68,12 @@ fun VideoZoomSheet(
   val playerPreferences = koinInject<PlayerPreferences>()
   val defaultZoom by playerPreferences.defaultVideoZoom.collectAsState()
   val panAndZoomEnabled by playerPreferences.panAndZoomEnabled.collectAsState()
-  var zoom by remember { mutableFloatStateOf(videoZoom) }
+  var zoom by remember(videoZoom) { mutableFloatStateOf(videoZoom) }
 
   val currentOnSetVideoZoom by rememberUpdatedState(onSetVideoZoom)
-
-  LaunchedEffect(Unit) {
-    val mpvZoom = PlaybackSession.getPropertyDouble("video-zoom")?.toFloat() ?: videoZoom
-    zoom = mpvZoom
-  }
-
-  LaunchedEffect(zoom) {
-    if (zoomControlEnabled) currentOnSetVideoZoom(zoom)
+  val applyZoom: (Float) -> Unit = { newZoom ->
+    zoom = newZoom
+    if (zoomControlEnabled) currentOnSetVideoZoom(newZoom)
   }
 
   PlayerSheet(onDismissRequest = onDismissRequest) {
@@ -84,13 +81,13 @@ fun VideoZoomSheet(
       zoom = zoom,
       defaultZoom = defaultZoom,
       panAndZoomEnabled = panAndZoomEnabled,
-      onZoomChange = { newZoom -> zoom = newZoom },
+      onZoomChange = applyZoom,
       onSetAsDefault = {
         if (zoomControlEnabled) playerPreferences.defaultVideoZoom.set(zoom)
       },
       onReset = {
         if (zoomControlEnabled) {
-          zoom = 0f
+          applyZoom(0f)
           playerPreferences.defaultVideoZoom.set(0f)
         }
         if (panControlEnabled) onResetVideoPan()
@@ -161,7 +158,7 @@ private fun ZoomVideoSheet(
       SliderItem(
         label = stringResource(id = R.string.player_sheets_zoom_slider_label),
         value = zoom,
-        valueText = "%.2fx".format(zoom),
+        valueText = String.format(Locale.US, "%.2fx", 2.0.pow(zoom.toDouble())),
         onChange = onZoomChange,
         max = 3f,
         min = -1f,

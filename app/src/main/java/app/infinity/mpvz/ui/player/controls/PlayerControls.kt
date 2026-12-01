@@ -424,7 +424,13 @@ fun PlayerControls(
     val audioTracks by viewModel.audioTracks.collectAsState(persistentListOf())
     val sleepTimerTimeRemaining by viewModel.remainingTime.collectAsState()
     val speedPresets by playerPreferences.speedPresets.collectAsState()
-    val sortedSpeedPresets = remember(speedPresets) { speedPresets.map { it.toFloat() }.sorted() }
+    val sortedSpeedPresets =
+      remember(speedPresets) {
+        speedPresets
+          .mapNotNull { it.toFloatOrNull()?.takeIf(Float::isFinite) }
+          .distinct()
+          .sorted()
+      }
 
     val nativeSnapshotForAudio by if (nativeEngineActive) {
       activity?.nativePlaybackSnapshot?.collectAsState() ?: remember { mutableStateOf(NativePlaybackSnapshot()) }
@@ -2044,7 +2050,12 @@ fun PlayerControls(
     val sortedSpeedPresets =
       androidx.compose.runtime.remember(
         speedPresets,
-      ) { speedPresets.map { it.toFloat() }.sorted() }
+      ) {
+        speedPresets
+          .mapNotNull { it.toFloatOrNull()?.takeIf(Float::isFinite) }
+          .distinct()
+          .sorted()
+      }
 
     val nativeSnapshotForSheets by if (nativeEngineActive && sheetShown != Sheets.None) {
       activity?.nativePlaybackSnapshot?.collectAsState() ?: remember { mutableStateOf(NativePlaybackSnapshot()) }

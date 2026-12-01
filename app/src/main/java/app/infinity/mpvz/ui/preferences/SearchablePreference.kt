@@ -1162,12 +1162,6 @@ object SearchablePreferences {
         SearchEntrySpec(R.string.pref_mpv_conf_overrides_title, listOf("mpv", "config", "override", "ownership")),
       )
       addSearchEntries(
-        category = "Network",
-        screen = AdvancedPreferencesScreen,
-        anchorItemIndex = 9,
-        SearchEntrySpec(R.string.pref_enable_hls_proxy_title, listOf("hls", "proxy", "streaming", "network")),
-      )
-      addSearchEntries(
         category = "Advanced",
         screen = CustomButtonScreen,
         anchorItemIndex = 0,

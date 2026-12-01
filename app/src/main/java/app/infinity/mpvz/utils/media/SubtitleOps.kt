@@ -17,6 +17,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.URI
 import java.util.Locale
 
 /**
@@ -25,6 +26,48 @@ import java.util.Locale
  */
 object SubtitleOps {
   private const val TAG = "SubtitleOps"
+  private val SCHEME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://.*")
+  private val SUBTITLE_EXTENSIONS =
+    setOf(
+      // Common & modern
+      "srt",
+      "vtt",
+      "ass",
+      "ssa",
+      // DVD / Blu-ray
+      "sub",
+      "idx",
+      "sup",
+      // Streaming / TTML / Timed Text
+      "ttml",
+      "dfxp",
+      "itt",
+      "ebu",
+      "imsc",
+      "usf",
+      // Online platforms
+      "sbv",
+      "srv1",
+      "srv2",
+      "srv3",
+      // Legacy & niche
+      "sami",
+      "smi",
+      "mpl",
+      "pjs",
+      "stl",
+      "rt",
+      "psb",
+      "cap",
+      // Broadcast captions
+      "scc",
+      "vttx",
+      // Karaoke / lyrics
+      "lrc",
+      "krc",
+      // Raw bitmap PGS
+      "pgs",
+    )
 
   suspend fun autoloadSubtitles(
     videoFilePath: String,
@@ -36,24 +79,15 @@ object SubtitleOps {
     try {
       if (!isGenerationCurrent(expectedGeneration)) return@withContext
 
-      // Skip file descriptor URIs (these don't have a parent directory concept)
-      if (videoFilePath.startsWith("fd://")) return@withContext
-
-      // For content:// URIs, we can't autoload (no direct filesystem access to parent directory)
-      if (videoFilePath.startsWith("content://")) return@withContext
-
       if (MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.SUBTITLE_DISCOVERY)) return@withContext
 
-      // Check if this is a network stream (http, https, rtmp, etc.)
-      val isNetworkStream = videoFilePath.matches(Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://.*"))
-
-      if (isNetworkStream) {
-        Log.d(TAG, "Skipping direct network subtitle autoload for: $videoFilePath")
+      val localVideoPath = resolveLocalVideoPath(videoFilePath)
+      if (localVideoPath == null) {
+        Log.d(TAG, "Skipping local subtitle autoload for URI/stream: $videoFilePath")
         return@withContext
-      } else {
-        // For local files, scan the directory
-        autoloadLocalSubtitles(videoFilePath, videoFileName, expectedGeneration, selectFirst)
       }
+
+      autoloadLocalSubtitles(localVideoPath, videoFileName, expectedGeneration, selectFirst)
     } catch (cancellation: CancellationException) {
       throw cancellation
     } catch (e: Exception) {
@@ -75,8 +109,9 @@ object SubtitleOps {
       videoDirectory.listFiles()?.filter { file ->
         file.isFile &&
           isSubtitleFile(file.name) &&
-          file.nameWithoutExtension.startsWith(baseName, ignoreCase = true)
-      } ?: emptyList()
+          subtitleMatchesVideoBaseName(file.name, baseName)
+      }?.sortedBy { it.name.lowercase(Locale.ROOT) }
+        ?: emptyList()
 
     if (subtitles.isNotEmpty()) {
       withContext(Dispatchers.Main) {
@@ -105,52 +140,56 @@ object SubtitleOps {
     }
   }
 
-  private fun isSubtitleFile(fileName: String): Boolean {
-    val extension = fileName.substringAfterLast('.', "").lowercase(Locale.getDefault())
-    return extension in
-      setOf(
-        // Common & modern
-        "srt",
-        "vtt",
-        "ass",
-        "ssa",
-        // DVD / Blu-ray
-        "sub",
-        "idx",
-        "sup",
-        // Streaming / XML / Professional
-        "xml",
-        "ttml",
-        "dfxp",
-        "itt",
-        "ebu",
-        "imsc",
-        "usf",
-        // Online platforms
-        "sbv",
-        "srv1",
-        "srv2",
-        "srv3",
-        "json",
-        // Legacy & niche
-        "sami",
-        "smi",
-        "mpl",
-        "pjs",
-        "stl",
-        "rt",
-        "psb",
-        "cap",
-        // Broadcast captions
-        "scc",
-        "vttx",
-        // Karaoke / lyrics
-        "lrc",
-        "krc",
-        // Fallback / raw text
-        "txt",
-        "pgs",
-      )
+  internal fun resolveLocalVideoPath(videoFilePath: String): String? {
+    val trimmed = videoFilePath.trim()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.startsWith("fd://", ignoreCase = true) ||
+      trimmed.startsWith("content://", ignoreCase = true)
+    ) {
+      return null
+    }
+    if (trimmed.startsWith("file://", ignoreCase = true)) {
+      return runCatching {
+        val parsed = URI(trimmed)
+        if (parsed.scheme.equals("file", ignoreCase = true)) {
+          parsed.path?.takeIf { it.isNotBlank() }
+        } else {
+          null
+        }
+      }.getOrElse {
+        trimmed
+          .substringAfter("://")
+          .substringBefore('?')
+          .substringBefore('#')
+          .takeIf { it.isNotBlank() }
+      }
+    }
+    return if (SCHEME_REGEX.matches(trimmed)) null else trimmed
+  }
+
+  internal fun subtitleMatchesVideoBaseName(
+    subtitleFileName: String,
+    videoBaseName: String,
+  ): Boolean {
+    if (videoBaseName.isBlank()) return false
+    val subtitleBase = subtitleFileName.substringBeforeLast('.')
+    if (subtitleBase.equals(videoBaseName, ignoreCase = true)) return true
+    if (subtitleBase.length <= videoBaseName.length) return false
+    if (!subtitleBase.startsWith(videoBaseName, ignoreCase = true)) return false
+    val nextChar = subtitleBase[videoBaseName.length]
+    return when (nextChar) {
+      '.', '_', '-', '[', '(' -> true
+      ' ' -> {
+        val remainder = subtitleBase.substring(videoBaseName.length).trimStart()
+        remainder.isNotEmpty() && !remainder[0].isDigit()
+      }
+      else -> false
+    }
+  }
+
+  internal fun isSubtitleFile(fileName: String): Boolean {
+    val extension = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    return extension in SUBTITLE_EXTENSIONS
   }
 
   private fun isGenerationCurrent(expectedGeneration: Long?): Boolean =

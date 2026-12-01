@@ -96,7 +96,7 @@ fun SubtitleSettingsTypographyCard(
       borderStyleOptions + borderSizeOptions + shadowOffsetOptions
   val fileManager = koinInject<FileManager>()
   var isExpanded by remember { mutableStateOf(true) }
-  val fonts by remember { mutableStateOf(mutableListOf<String>("Default")) }
+  var fonts by remember { mutableStateOf(listOf("Default")) }
   var fontsLoadingIndicator: (@Composable () -> Unit)? by remember {
     val indicator: (@Composable () -> Unit) = {
       CircularProgressIndicator(Modifier.size(32.dp))
@@ -104,25 +104,28 @@ fun SubtitleSettingsTypographyCard(
     mutableStateOf(indicator)
   }
   LaunchedEffect(Unit) {
-    withContext(Dispatchers.IO) {
-      val fontsDir = fileManager.fromPath(context.filesDir.path + "/fonts")
-      if (fileManager.exists(fontsDir)) {
-        fonts.addAll(
-          fileManager
-            .listFiles(fontsDir)
-            .filter { fileManager.isFile(it) && fileManager.getName(it).lowercase().matches(".*\\.[ot]tf$".toRegex()) }
-            .mapNotNull {
-              runCatching {
-                TTFFile
-                  .open(fileManager.getInputStream(it) ?: return@mapNotNull null)
-                  .families.values
-                  .first()
-              }.getOrNull()
-            }.distinct(),
-        )
+    val loadedFonts =
+      withContext(Dispatchers.IO) {
+        val discovered = mutableListOf("Default")
+        val fontsDir = fileManager.fromPath(context.filesDir.path + "/fonts")
+        if (fileManager.exists(fontsDir)) {
+          discovered.addAll(
+            fileManager
+              .listFiles(fontsDir)
+              .filter { fileManager.isFile(it) && fileManager.getName(it).lowercase().matches(".*\\.[ot]tf$".toRegex()) }
+              .mapNotNull { fontFile ->
+                runCatching {
+                  fileManager.getInputStream(fontFile)?.use { inputStream ->
+                    TTFFile.open(inputStream).families.values.firstOrNull()
+                  }
+                }.getOrNull()
+              }.distinct(),
+          )
+        }
+        discovered.distinct()
       }
-      fontsLoadingIndicator = null
-    }
+    fonts = loadedFonts
+    fontsLoadingIndicator = null
   }
 
   ExpandableCard(

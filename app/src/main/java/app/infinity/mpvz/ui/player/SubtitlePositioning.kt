@@ -88,20 +88,7 @@ fun calculateSecondarySubtitlePosition(
 ): Int {
   val primary = clampSubtitlePosition(primaryPosition)
 
-  val width =
-    screenWidth ?: PlaybackSession.getPropertyInt("osd-width")?.toFloat()
-      ?: GlobalContext
-        .get()
-        .get<android.content.Context>()
-        .resources.displayMetrics.widthPixels
-        .toFloat()
-  val height =
-    screenHeight ?: PlaybackSession.getPropertyInt("osd-height")?.toFloat()
-      ?: GlobalContext
-        .get()
-        .get<android.content.Context>()
-        .resources.displayMetrics.heightPixels
-        .toFloat()
+  val (width, height) = resolveSubtitleViewport(screenWidth, screenHeight)
 
   // Calculate the hitbox of the primary subtitle
   val (_, upperBound) = getSubtitleHitboxBounds(width, height)
@@ -142,23 +129,46 @@ fun applySubtitlePositions(
   val primary = clampSubtitlePosition(primaryPosition)
   PlaybackSession.setPropertyInt("sub-pos", primary)
 
-  // Retrieve OSD or display dimensions as fallbacks if null
-  val width =
-    screenWidth ?: PlaybackSession.getPropertyInt("osd-width")?.toFloat()
-      ?: GlobalContext
-        .get()
-        .get<android.content.Context>()
-        .resources.displayMetrics.widthPixels
-        .toFloat()
-  val height =
-    screenHeight ?: PlaybackSession.getPropertyInt("osd-height")?.toFloat()
-      ?: GlobalContext
-        .get()
-        .get<android.content.Context>()
-        .resources.displayMetrics.heightPixels
-        .toFloat()
+  val (width, height) = resolveSubtitleViewport(screenWidth, screenHeight)
 
   PlaybackSession.setPropertyInt("secondary-sub-pos", calculateSecondarySubtitlePosition(primary, width, height))
+}
+
+internal fun resolveSubtitleViewportDimension(
+  explicitValue: Float?,
+  mpvValue: Int?,
+  displayFallbackPx: Int,
+): Float {
+  val positiveExplicit = explicitValue?.takeIf { it.isFinite() && it > 0f }
+  if (positiveExplicit != null) return positiveExplicit
+  val positiveMpv = mpvValue?.toFloat()?.takeIf { it.isFinite() && it > 0f }
+  if (positiveMpv != null) return positiveMpv
+  return displayFallbackPx.toFloat().coerceAtLeast(1f)
+}
+
+private fun resolveSubtitleViewport(
+  screenWidth: Float?,
+  screenHeight: Float?,
+): Pair<Float, Float> {
+  val displayMetrics by lazy {
+    GlobalContext
+      .get()
+      .get<android.content.Context>()
+      .resources.displayMetrics
+  }
+  val width =
+    resolveSubtitleViewportDimension(
+      explicitValue = screenWidth,
+      mpvValue = if (screenWidth != null) null else PlaybackSession.getPropertyInt("osd-width"),
+      displayFallbackPx = displayMetrics.widthPixels,
+    )
+  val height =
+    resolveSubtitleViewportDimension(
+      explicitValue = screenHeight,
+      mpvValue = if (screenHeight != null) null else PlaybackSession.getPropertyInt("osd-height"),
+      displayFallbackPx = displayMetrics.heightPixels,
+    )
+  return width to height
 }
 
 fun applySubtitleLayout(

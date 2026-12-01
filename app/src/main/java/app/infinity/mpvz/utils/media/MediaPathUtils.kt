@@ -11,6 +11,7 @@ package app.infinity.mpvz.utils.media
 
 import app.infinity.mpvz.preferences.PlayerPreferences
 import app.infinity.mpvz.ui.player.PlaybackSession
+import java.util.Locale
 
 /**
  * Extracts the file extension from a path or URI string, stripping query
@@ -24,11 +25,12 @@ import app.infinity.mpvz.ui.player.PlaybackSession
  * "content://media/123".fileExtension() == ""
  * ```
  */
-fun String.fileExtension(): String =
-  substringBefore('?')
-    .substringBefore('#')
-    .substringAfterLast('.', "")
-    .lowercase()
+fun String.fileExtension(): String {
+  val withoutFragment = substringBefore('#')
+  val withoutQuery = withoutFragment.substringBefore('?')
+  val lastSegment = withoutQuery.substringAfterLast('/').substringAfterLast('\\')
+  return lastSegment.substringAfterLast('.', "").lowercase(Locale.ROOT)
+}
 
 /**
  * Returns the MPV seek mode string based on the user's precise-seeking preference

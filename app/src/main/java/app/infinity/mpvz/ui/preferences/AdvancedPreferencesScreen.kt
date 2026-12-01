@@ -77,7 +77,6 @@ import app.infinity.mpvz.utils.device.AdaptiveBufferManager
 import app.infinity.mpvz.ui.utils.LocalBackStack
 import app.infinity.mpvz.ui.utils.LocalShowSettingsBackArrow
 import app.infinity.mpvz.ui.utils.popSafely
-import app.infinity.mpvz.utils.clipboard.SafeClipboard
 import app.infinity.mpvz.utils.history.RecentlyPlayedOps
 import app.infinity.mpvz.utils.media.PlaybackStateEvents
 import kotlinx.coroutines.Dispatchers
@@ -596,23 +595,6 @@ object AdvancedPreferencesScreen : Screen {
 
           item {
             PreferenceCard {
-              val enableHlsProxy by preferences.enableHlsProxy.collectAsState()
-
-              SwitchPreference(
-                modifier = Modifier.settingsSearchTarget(R.string.pref_enable_hls_proxy_title),
-                value = enableHlsProxy,
-                onValueChange = preferences.enableHlsProxy::set,
-                title = { Text(stringResource(R.string.pref_enable_hls_proxy_title)) },
-                summary = {
-                  Text(
-                    stringResource(R.string.pref_enable_hls_proxy_summary),
-                    color = MaterialTheme.colorScheme.outline,
-                  )
-                },
-              )
-
-              PreferenceDivider()
-
               val totalRamMb = AdaptiveBufferManager.getTotalRamMb(context)
               val mpvBufferMb = AdaptiveBufferManager.getMpvBufferMb(context)
               val media3DalvikMb = AdaptiveBufferManager.getMedia3BufferMb(context)
@@ -999,7 +981,7 @@ object AdvancedPreferencesScreen : Screen {
 
           item {
             PreferenceCard {
-              val activity = LocalActivity.current!!
+              val hostContext = LocalActivity.current ?: context
               val verboseLogging by preferences.verboseLogging.collectAsState()
 
               SwitchPreference(
@@ -1029,14 +1011,8 @@ object AdvancedPreferencesScreen : Screen {
                 onClick = {
                   scope.launch(Dispatchers.IO) {
                     val deviceInfo = CrashActivity.collectDeviceInfo()
-                    val logcat = CrashActivity.collectLogcat()
-
-                    SafeClipboard.copyPlainText(
-                      context = context,
-                      label = "mpvzero_logs",
-                      text = CrashActivity.concatLogs(deviceInfo, null, logcat),
-                    )
-                    CrashActivity.shareLogs(deviceInfo, null, logcat, activity)
+                    val logcat = runCatching { CrashActivity.collectLogcat() }.getOrDefault("")
+                    CrashActivity.shareLogs(deviceInfo, null, logcat, hostContext)
                   }
                 },
               )

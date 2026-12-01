@@ -11,6 +11,7 @@ package app.infinity.mpvz.presentation.crash
 
 import android.app.Activity
 import android.content.ClipData
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -83,15 +84,15 @@ import java.io.File
 import java.io.InputStreamReader
 
 class CrashActivity : AppCompatActivity() {
-  private var logcat: String = ""
+  private var logcat by mutableStateOf("")
   private val appearancePreferences: AppearancePreferences by inject()
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     val debugLogsMode = intent.getBooleanExtra(EXTRA_DEBUG_LOGS_MODE, false)
     if (!debugLogsMode) {
-      lifecycle.coroutineScope.launch {
-        logcat = collectLogcat()
+      lifecycle.coroutineScope.launch(Dispatchers.IO) {
+        logcat = runCatching { collectLogcat() }.getOrDefault("")
       }
     }
     setContent {
@@ -173,34 +174,44 @@ class CrashActivity : AppCompatActivity() {
       deviceInfo: String,
       exceptionString: String? = null,
       logcat: String,
-      activity: Activity,
+      context: Context,
     ) {
       // Advanced Settings calls this without an exception. In that case open the
       // interactive log viewer instead of immediately throwing the user into a share sheet.
       // Crash reports still use the original export/share flow below.
       if (exceptionString == null) {
+        val viewerIntent =
+          Intent(context, CrashActivity::class.java)
+            .putExtra(EXTRA_DEBUG_LOGS_MODE, true)
+            .apply {
+              if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         withContext(Dispatchers.Main) {
-          activity.startActivity(
-            Intent(activity, CrashActivity::class.java).putExtra(EXTRA_DEBUG_LOGS_MODE, true),
-          )
+          context.startActivity(viewerIntent)
         }
         return
       }
 
-      withContext(NonCancellable) {
-        val file = File(activity.cacheDir, "mpvzero_logs.txt")
-        if (file.exists()) file.delete()
-        file.createNewFile()
-        file.appendText(concatLogs(deviceInfo, exceptionString, logcat))
-        val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.provider", file)
-        val intent = Intent(Intent.ACTION_SEND)
-        intent.putExtra(Intent.EXTRA_STREAM, uri)
-        intent.clipData = ClipData.newRawUri(null, uri)
-        intent.type = "text/plain"
-        intent.flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
-        activity.startActivity(
-          Intent.createChooser(intent, activity.getString(R.string.crash_screen_share)),
-        )
+      val shareIntent =
+        withContext(NonCancellable) {
+          val file = File(context.cacheDir, "mpvzero_logs.txt")
+          if (file.exists()) file.delete()
+          file.createNewFile()
+          file.appendText(concatLogs(deviceInfo, exceptionString, logcat))
+          val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
+          val intent =
+            Intent(Intent.ACTION_SEND).apply {
+              putExtra(Intent.EXTRA_STREAM, uri)
+              clipData = ClipData.newRawUri(null, uri)
+              type = "text/plain"
+              flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+            }
+          Intent.createChooser(intent, context.getString(R.string.crash_screen_share)).apply {
+            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+        }
+      withContext(Dispatchers.Main) {
+        context.startActivity(shareIntent)
       }
     }
 
@@ -223,11 +234,16 @@ class CrashActivity : AppCompatActivity() {
         }.toString()
 
     fun collectLogcat(): String {
-      val process = Runtime.getRuntime()
-      val reader = BufferedReader(InputStreamReader(process.exec("logcat -d").inputStream))
       val logcat = StringBuilder()
-      // reader.lines() looks much nicer so why not use it on devices that support it?
-      reader.lines().forEach(logcat::appendLine)
+      var process: Process? = null
+      try {
+        process = Runtime.getRuntime().exec(arrayOf("logcat", "-d"))
+        BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+          reader.lines().forEach(logcat::appendLine)
+        }
+      } finally {
+        process?.destroy()
+      }
       val media3Lines =
         logcat
           .lineSequence()
@@ -295,12 +311,19 @@ class CrashActivity : AppCompatActivity() {
       logcat.appendLine("===== gfxinfo frame statistics =====")
       logcat.appendLine(
         runCatching {
-          Runtime.getRuntime()
-            .exec(arrayOf("dumpsys", "gfxinfo", BuildConfig.APPLICATION_ID, "framestats"))
-            .inputStream
-            .bufferedReader()
-            .use { it.readText() }
-            .ifBlank { "No gfxinfo frame statistics returned." }
+          var gfxProcess: Process? = null
+          try {
+            gfxProcess =
+              Runtime.getRuntime()
+                .exec(arrayOf("dumpsys", "gfxinfo", BuildConfig.APPLICATION_ID, "framestats"))
+            gfxProcess
+              .inputStream
+              .bufferedReader()
+              .use { it.readText() }
+              .ifBlank { "No gfxinfo frame statistics returned." }
+          } finally {
+            gfxProcess?.destroy()
+          }
         }.getOrElse { error -> "Unable to collect gfxinfo: ${error.javaClass.simpleName}: ${error.message}" },
       )
       return logcat.toString()

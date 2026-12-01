@@ -10,6 +10,7 @@
 package app.infinity.mpvz.ui.player.controls
 
 import android.net.Uri
+import java.io.File
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
@@ -148,7 +149,7 @@ fun PlayerSheets(
           },
           onFileSelected = { path ->
             showFilePicker = false
-            onAddSubtitle(Uri.parse("file://$path"))
+            onAddSubtitle(selectedPathToUri(path))
           },
           onSystemPickerRequest = {
             showFilePicker = false
@@ -297,7 +298,7 @@ fun PlayerSheets(
           },
           onFileSelected = { path ->
             showAudioFilePicker = false
-            onAddAudio(Uri.parse("file://$path"))
+            onAddAudio(selectedPathToUri(path))
           },
           onSystemPickerRequest = {
             showAudioFilePicker = false
@@ -515,6 +516,10 @@ fun PlayerSheets(
           swipeOffset = playlistSwipeOffset,
           isAudioOnly = isAudioOnly,
         )
+      } else {
+        LaunchedEffect(Unit) {
+          onDismissRequest()
+        }
       }
     }
 
@@ -545,5 +550,15 @@ fun PlayerSheets(
         onDismissRequest = onDismissRequest,
       )
     }
+  }
+}
+
+private fun selectedPathToUri(path: String): Uri {
+  val trimmed = path.trim()
+  val lower = trimmed.lowercase()
+  return when {
+    lower.startsWith("content://") || lower.startsWith("http://") || lower.startsWith("https://") ->
+      Uri.parse(trimmed)
+    else -> Uri.fromFile(File(trimmed.removePrefix("file://")))
   }
 }

@@ -44,11 +44,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.infinity.mpvz.R
 import app.infinity.mpvz.domain.update.Release
+import app.infinity.mpvz.domain.update.UpdateManager
 import app.infinity.mpvz.ui.icons.Icon
 import app.infinity.mpvz.ui.icons.Icons
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /**
  * Bottom sheet shown when a new release is available or downloaded. Release notes arrive as
@@ -75,7 +79,10 @@ fun UpdateSheet(
     release.previewBuildNumber?.let { buildNumber ->
       stringResource(R.string.update_beta_build_format, buildNumber)
     } ?: release.tagName.removePrefix("v")
-  val downloadSize = release.assets.find { it.name.endsWith(".apk") }?.size ?: 0L
+  val downloadSize =
+    UpdateManager.selectBestApkAsset(release.assets)?.size
+      ?: release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }?.size
+      ?: 0L
 
   ModalBottomSheet(
     onDismissRequest = { if (!isDownloading) onDismiss() },
@@ -291,6 +298,8 @@ private fun MetaItem(
 
 @Composable
 private fun DownloadProgressSection(progress: Float) {
+  val isDeterminate = progress.isFinite() && progress >= 0f
+  val percent = if (isDeterminate) progress.roundToInt().coerceIn(0, 100) else 0
   Column(modifier = Modifier.fillMaxWidth()) {
     Row(
       modifier = Modifier.fillMaxWidth(),
@@ -301,19 +310,29 @@ private fun DownloadProgressSection(progress: Float) {
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
-      Text(
-        text = stringResource(R.string.update_progress_percent, progress.toInt()),
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.primary,
-      )
+      if (isDeterminate) {
+        Text(
+          text = stringResource(R.string.update_progress_percent, percent),
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.primary,
+        )
+      }
     }
     Spacer(modifier = Modifier.height(8.dp))
-    LinearProgressIndicator(
-      progress = { if (progress >= 0) progress / 100f else 0f },
-      modifier = Modifier.fillMaxWidth(),
-      color = MaterialTheme.colorScheme.primary,
-      trackColor = MaterialTheme.colorScheme.surfaceVariant,
-    )
+    if (isDeterminate) {
+      LinearProgressIndicator(
+        progress = { percent / 100f },
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.primary,
+        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+      )
+    } else {
+      LinearProgressIndicator(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.primary,
+        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+      )
+    }
     Spacer(modifier = Modifier.height(8.dp))
   }
 }
@@ -322,10 +341,10 @@ private fun formatFileSize(
   size: Long,
   unknownLabel: String,
 ): String {
-  if (size <= 0) return unknownLabel
+  if (size <= 0L) return unknownLabel
   val units = arrayOf("B", "KB", "MB", "GB", "TB")
-  val digitGroups = (Math.log10(size.toDouble()) / Math.log10(1024.0)).toInt()
-  return String.format("%.1f %s", size / Math.pow(1024.0, digitGroups.toDouble()), units[digitGroups])
+  val digitGroups = (ln(size.toDouble()) / ln(1024.0)).toInt().coerceIn(0, units.lastIndex)
+  return String.format(Locale.US, "%.1f %s", size / 1024.0.pow(digitGroups), units[digitGroups])
 }
 
 private fun formatDate(dateString: String): String {

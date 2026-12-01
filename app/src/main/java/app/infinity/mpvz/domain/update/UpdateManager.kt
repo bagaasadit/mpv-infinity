@@ -156,81 +156,6 @@ class UpdateManager(
     )
   }
 
-  private fun selectBestApkAsset(assets: List<Asset>): Asset? {
-    val deviceArch = getDeviceArchitecture()
-    val compatibleAssets =
-      assets.filter { asset ->
-        (asset.name.startsWith("mpvZero-", ignoreCase = true) ||
-          asset.name.startsWith("Mpv", ignoreCase = true)) &&
-          asset.name.endsWith(".apk", ignoreCase = true) &&
-          asset.name.matchesApkVariant(BuildConfig.UPDATE_APK_VARIANT)
-      }
-
-    // First, try to find architecture-specific APK
-    val archSpecificApk =
-      compatibleAssets.firstOrNull { asset ->
-        asset.name.hasAssetToken(deviceArch)
-      }
-
-    if (archSpecificApk != null) {
-      return archSpecificApk
-    }
-
-    // Fallback to universal APK
-    val universalApk =
-      compatibleAssets.firstOrNull { asset ->
-        asset.name.hasAssetToken("universal")
-      }
-
-    if (universalApk != null) {
-      return universalApk
-    }
-
-    // FongMi and No-Vulkan universal assets use the flavor marker instead of "universal".
-    return compatibleAssets.firstOrNull { asset ->
-      SUPPORTED_ARCHITECTURES.none { architecture -> asset.name.hasAssetToken(architecture) }
-    }
-  }
-
-  private fun String.matchesApkVariant(variant: String): Boolean {
-    val isFongMi = hasAssetToken("fongmi")
-    val isNoVulkan = hasAssetToken("no-vulkan")
-    return when (variant) {
-      "fongmi" -> isFongMi
-      "no-vulkan" -> isNoVulkan
-      "standard" -> !isFongMi && !isNoVulkan
-      else -> false
-    }
-  }
-
-  private fun String.hasAssetToken(token: String): Boolean =
-    Regex(
-      pattern = "(?:^|-)${Regex.escape(token)}(?:-|\\.apk$)",
-      option = RegexOption.IGNORE_CASE,
-    ).containsMatchIn(this)
-
-  private fun getDeviceArchitecture(): String {
-    // Get the primary ABI (Application Binary Interface)
-    val primaryAbi =
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-        Build.SUPPORTED_ABIS[0]
-      } else {
-        @Suppress("DEPRECATION")
-        Build.CPU_ABI
-      }
-
-    // Map Android ABI names to your APK naming convention
-    return when (primaryAbi) {
-      "arm64-v8a" -> "arm64-v8a"
-      "armeabi-v7a" -> "armeabi-v7a"
-      "x86" -> "x86"
-      "x86_64" -> "x86_64"
-      else -> "universal" // Fallback for unknown architectures
-    }
-  }
-
-  private fun apkCacheDir(): File = context.externalCacheDir ?: context.cacheDir
-
   private fun safeApkName(rawName: String): String {
     val base = File(rawName.replace('\\', '/')).name
     if (base.isBlank() || base == "." || base == ".." || base.contains("..") || !base.endsWith(".apk", ignoreCase = true)) {
@@ -352,11 +277,80 @@ class UpdateManager(
     }
   }
 
-  private companion object {
-    const val STABLE_RELEASE_URL = "https://api.github.com/repos/bagaasadit/mpv-infinity/releases/latest"
-    const val PREVIEW_RELEASE_URL = "https://raw.githubusercontent.com/bagaasadit/mpv-infinity/main/latest.json"
-    const val LEGACY_IGNORED_VERSION_KEY = "ignored_version"
-    val PREVIEW_TAG_REGEX = Regex("""(?:preview-)?r(\d+)""", RegexOption.IGNORE_CASE)
-    val SUPPORTED_ARCHITECTURES = setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+  private fun apkCacheDir(): File = context.externalCacheDir ?: context.cacheDir
+
+  companion object {
+    private const val STABLE_RELEASE_URL = "https://api.github.com/repos/bagaasadit/mpv-infinity/releases/latest"
+    private const val PREVIEW_RELEASE_URL = "https://raw.githubusercontent.com/bagaasadit/mpv-infinity/main/latest.json"
+    private const val LEGACY_IGNORED_VERSION_KEY = "ignored_version"
+    private val PREVIEW_TAG_REGEX = Regex("""(?:preview-)?r(\d+)""", RegexOption.IGNORE_CASE)
+    private val SUPPORTED_ARCHITECTURES = setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+
+    internal fun selectBestApkAsset(assets: List<Asset>): Asset? {
+      val deviceArch = getDeviceArchitecture()
+      val compatibleAssets =
+        assets.filter { asset ->
+          (asset.name.startsWith("mpvZero-", ignoreCase = true) ||
+            asset.name.startsWith("Mpv", ignoreCase = true)) &&
+            asset.name.endsWith(".apk", ignoreCase = true) &&
+            asset.name.matchesApkVariant(BuildConfig.UPDATE_APK_VARIANT)
+        }
+
+      val archSpecificApk =
+        compatibleAssets.firstOrNull { asset ->
+          asset.name.hasAssetToken(deviceArch)
+        }
+      if (archSpecificApk != null) {
+        return archSpecificApk
+      }
+
+      val universalApk =
+        compatibleAssets.firstOrNull { asset ->
+          asset.name.hasAssetToken("universal")
+        }
+      if (universalApk != null) {
+        return universalApk
+      }
+
+      // FongMi and No-Vulkan universal assets use the flavor marker instead of "universal".
+      return compatibleAssets.firstOrNull { asset ->
+        SUPPORTED_ARCHITECTURES.none { architecture -> asset.name.hasAssetToken(architecture) }
+      }
+    }
+
+    private fun String.matchesApkVariant(variant: String): Boolean {
+      val isFongMi = hasAssetToken("fongmi")
+      val isNoVulkan = hasAssetToken("no-vulkan")
+      return when (variant) {
+        "fongmi" -> isFongMi
+        "no-vulkan" -> isNoVulkan
+        "standard" -> !isFongMi && !isNoVulkan
+        else -> false
+      }
+    }
+
+    private fun String.hasAssetToken(token: String): Boolean =
+      Regex(
+        pattern = "(?:^|-)${Regex.escape(token)}(?:-|\\.apk$)",
+        option = RegexOption.IGNORE_CASE,
+      ).containsMatchIn(this)
+
+    private fun getDeviceArchitecture(): String {
+      val primaryAbi =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+          Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
+        } else {
+          @Suppress("DEPRECATION")
+          Build.CPU_ABI.orEmpty()
+        }
+
+      return when (primaryAbi) {
+        "arm64-v8a" -> "arm64-v8a"
+        "armeabi-v7a" -> "armeabi-v7a"
+        "x86" -> "x86"
+        "x86_64" -> "x86_64"
+        else -> "universal"
+      }
+    }
   }
 }

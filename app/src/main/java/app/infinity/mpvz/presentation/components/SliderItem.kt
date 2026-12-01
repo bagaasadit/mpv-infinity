@@ -245,7 +245,7 @@ fun VerticalSlider(
 @Composable
 private fun PreviewVerticalSliderItem() {
   VerticalSliderItem(
-    "sex",
+    "Preview Slider",
     1,
     "2",
     {},

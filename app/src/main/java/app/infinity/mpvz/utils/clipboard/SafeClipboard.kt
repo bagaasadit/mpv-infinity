@@ -21,7 +21,7 @@ import java.nio.charset.StandardCharsets
 object SafeClipboard {
   const val MAX_CLIPBOARD_BYTES: Int = 512 * 1024
   private const val RETRY_BYTES: Int = 128 * 1024
-  private const val LEGACY_DEBUG_DUMP_LABEL = "Mpv∞_logs"
+  private val DEBUG_DUMP_LABELS = setOf("mpvzero_logs", "Mpv∞_logs")
 
   data class TruncatedText(
     val text: String,
@@ -48,7 +48,7 @@ object SafeClipboard {
     // The interactive viewer now owns explicit Copy/Share/Export actions, so opening "Dump logs"
     // must not mutate the user's clipboard or show a misleading "Copied" toast. Keep this guard
     // narrowly scoped to that legacy call site; crash-report and explicit-copy labels are unchanged.
-    if (label == LEGACY_DEBUG_DUMP_LABEL) {
+    if (label in DEBUG_DUMP_LABELS) {
       val byteCount = rawText.toByteArray(StandardCharsets.UTF_8).size
       return CopyResult(copiedBytes = 0, originalBytes = byteCount, truncated = false)
     }
@@ -82,7 +82,7 @@ object SafeClipboard {
     }
 
     fun suffixFor(copiedBytes: Int) =
-      "\n\n[MPV_INFINITY: copied first $copiedBytes of $bytes bytes. Use Share/Export for full content.]"
+      "\n\n[mpvZero: copied first $copiedBytes of $bytes bytes. Use Share/Export for full content.]"
 
     val suffixBytes = suffixFor(0).toByteArray(StandardCharsets.UTF_8).size
     val budget = (maxBytes - suffixBytes).coerceAtLeast(0)

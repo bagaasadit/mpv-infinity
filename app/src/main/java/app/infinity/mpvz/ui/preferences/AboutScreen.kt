@@ -17,11 +17,7 @@ import android.os.Build
 import android.widget.ImageView
 import android.widget.Toast
 import androidx.annotation.StringRes
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -44,6 +40,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -60,10 +57,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -140,18 +133,6 @@ object AboutScreen : Screen {
       },
     ) { paddingValues ->
       val cs = MaterialTheme.colorScheme
-      val colorPrimary = cs.surfaceVariant
-      val colorTertiary = cs.surfaceVariant
-      val transition = rememberInfiniteTransition()
-      val fraction by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec =
-          infiniteRepeatable(
-            animation = tween(durationMillis = 5000),
-            repeatMode = RepeatMode.Reverse,
-          ),
-      )
       val cornerRadius = 28.dp
 
       Column(
@@ -165,28 +146,8 @@ object AboutScreen : Screen {
           Box(
             modifier =
               Modifier
-                .drawWithCache {
-                  val cx = size.width - size.width * fraction
-                  val cy = size.height * fraction
-
-                  val gradient =
-                    Brush.radialGradient(
-                      colors = listOf(colorPrimary, colorTertiary),
-                      center = Offset(cx, cy),
-                      radius = 800f,
-                    )
-
-                  onDrawBehind {
-                    drawRoundRect(
-                      brush = gradient,
-                      cornerRadius =
-                        CornerRadius(
-                          cornerRadius.toPx(),
-                          cornerRadius.toPx(),
-                        ),
-                    )
-                  }
-                }.padding(16.dp),
+                .background(cs.surfaceVariant, RoundedCornerShape(cornerRadius))
+                .padding(16.dp),
           ) {
             Column {
               Row(verticalAlignment = Alignment.CenterVertically) {
@@ -370,19 +331,44 @@ object AboutScreen : Screen {
                 Switch(checked = autoUpdate, onCheckedChange = updateViewModel::toggleAutoUpdate)
               }
               PreferenceDivider()
+              val isCheckingUpdates = updateState is UpdateViewModel.UpdateState.Loading
               Button(
                 onClick = { updateViewModel.checkForUpdate(manual = true) },
+                enabled = !isCheckingUpdates,
                 modifier = Modifier.fillMaxWidth().height(50.dp),
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = cs.surfaceVariant, contentColor = cs.onSurfaceVariant),
-              ) { Text("Check for Updates Now") }
-              if (updateState is UpdateViewModel.UpdateState.NoUpdate) {
-                Spacer(Modifier.height(8.dp))
-                Text(
-                  text = stringResource(R.string.ui_already_using_latest_version),
-                  style = MaterialTheme.typography.bodyMedium,
-                  color = cs.primary,
-                )
+              ) {
+                if (isCheckingUpdates) {
+                  CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = cs.onSurfaceVariant,
+                  )
+                  Spacer(Modifier.width(8.dp))
+                  Text("Checking for Updates...")
+                } else {
+                  Text("Check for Updates Now")
+                }
+              }
+              when (updateState) {
+                is UpdateViewModel.UpdateState.NoUpdate -> {
+                  Spacer(Modifier.height(8.dp))
+                  Text(
+                    text = stringResource(R.string.ui_already_using_latest_version),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = cs.primary,
+                  )
+                }
+                is UpdateViewModel.UpdateState.Error -> {
+                  Spacer(Modifier.height(8.dp))
+                  Text(
+                    text = "Unable to check for updates. Tap to retry.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = cs.error,
+                  )
+                }
+                else -> Unit
               }
             }
           }

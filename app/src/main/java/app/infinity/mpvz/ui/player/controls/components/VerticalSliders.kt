@@ -38,12 +38,21 @@ import app.infinity.mpvz.ui.theme.spacing
 fun percentage(
   value: Float,
   range: ClosedFloatingPointRange<Float>,
-): Float = ((value - range.start) / (range.endInclusive - range.start)).coerceIn(0f, 1f)
+): Float {
+  if (!value.isFinite()) return 0f
+  val span = range.endInclusive - range.start
+  if (!span.isFinite() || span <= 0f) return 0f
+  return ((value - range.start) / span).coerceIn(0f, 1f)
+}
 
 fun percentage(
   value: Int,
   range: ClosedRange<Int>,
-): Float = ((value - range.start - 0f) / (range.endInclusive - range.start)).coerceIn(0f, 1f)
+): Float {
+  val span = range.endInclusive.toLong() - range.start.toLong()
+  if (span <= 0L) return 0f
+  return ((value.toLong() - range.start.toLong()).toFloat() / span.toFloat()).coerceIn(0f, 1f)
+}
 
 @Composable
 fun VerticalSlider(

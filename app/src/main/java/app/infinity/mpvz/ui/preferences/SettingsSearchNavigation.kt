@@ -174,7 +174,6 @@ private val settingsSearchListAnchors: Map<Screen, List<SettingsSearchListAnchor
         SettingsSearchListAnchor(titleRes = R.string.pref_advanced_mpv_conf_storage_location, itemIndex = 5),
         SettingsSearchListAnchor(titleRes = R.string.pref_advanced_mpv_conf, itemIndex = 7),
         SettingsSearchListAnchor(titleRes = R.string.pref_advanced_input_conf, itemIndex = 7),
-        SettingsSearchListAnchor(titleRes = R.string.pref_enable_hls_proxy_title, itemIndex = 9),
         SettingsSearchListAnchor(titleRes = R.string.pref_enable_lua_scripts_title, itemIndex = 11),
         SettingsSearchListAnchor(titleRes = R.string.pref_manage_lua_scripts_title, itemIndex = 11),
         SettingsSearchListAnchor(titleRes = R.string.pref_advanced_clear_playback_history, itemIndex = 13),
