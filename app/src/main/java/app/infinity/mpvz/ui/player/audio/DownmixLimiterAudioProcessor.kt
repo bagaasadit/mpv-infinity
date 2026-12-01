@@ -45,7 +45,7 @@ class DownmixLimiterAudioProcessor : BaseAudioProcessor() {
     private const val TAG = "DownmixLimiter"
     private const val TARGET_CEILING_PCM16 = 0.8414f // -1.5 dBFS safe ceiling for mobile DSP / Xiaomi Atmos EQ
     private const val TARGET_CEILING_FLOAT = 0.8414f // -1.5 dBFS
-    private const val ATTACK_TIME_SEC = 0.0025f // 2.5 ms smooth lookahead attack
+    private const val ATTACK_TIME_SEC = 0.0005f // 0.5 ms smooth attack (~5x time constants inside 2.5 ms lookahead)
     private const val RELEASE_TIME_SEC = 0.050f // 50 ms release
     private const val LOOKAHEAD_TIME_SEC = 0.0025f // 2.5 ms lookahead delay window
 
@@ -58,6 +58,7 @@ class DownmixLimiterAudioProcessor : BaseAudioProcessor() {
   @Volatile var enableLfeMixing: Boolean = false
   @Volatile var enableBinauralCrossfeed: Boolean = false
   @Volatile var enableStereoCrossfeed: Boolean = false
+  @Volatile var crossfeedStrength: Float = 1.0f
 
   /**
    * When true, disables downmixing completely and passes through the audio untouched (NOT_SET).
@@ -72,11 +73,15 @@ class DownmixLimiterAudioProcessor : BaseAudioProcessor() {
   private var attackCoeff = 0.9917f
   private var releaseCoeff = 0.9995f
 
-  // Ring buffer for lookahead delay line
+  // Ring buffer for lookahead delay line and peak tracking
   private var lookaheadFrames = 120
   private var delayBufferL = FloatArray(120)
   private var delayBufferR = FloatArray(120)
+  private var delayPeak = FloatArray(120)
   private var delayIndex = 0
+  private var windowPeak = 0.0f
+  private var windowPeakIndex = 0
+  private var framesQueuedSinceFlush = 0
 
   // Pre-allocated array to eliminate GC allocation churn on the realtime audio thread
   private var channelSamples = FloatArray(16)
@@ -134,11 +139,16 @@ class DownmixLimiterAudioProcessor : BaseAudioProcessor() {
     if (delayBufferL.size < lookaheadFrames) {
       delayBufferL = FloatArray(lookaheadFrames)
       delayBufferR = FloatArray(lookaheadFrames)
+      delayPeak = FloatArray(lookaheadFrames)
     } else {
       delayBufferL.fill(0.0f, 0, lookaheadFrames)
       delayBufferR.fill(0.0f, 0, lookaheadFrames)
+      delayPeak.fill(0.0f, 0, lookaheadFrames)
     }
     delayIndex = 0
+    windowPeak = 0.0f
+    windowPeakIndex = 0
+    framesQueuedSinceFlush = 0
 
     val outputEncoding = if (outputFloatingPoint) C.ENCODING_PCM_FLOAT else C.ENCODING_PCM_16BIT
 
@@ -313,16 +323,25 @@ class DownmixLimiterAudioProcessor : BaseAudioProcessor() {
           rightSum = fr + 0.7071f * br
         }
 
-        // Fallback for other multichannel formats (3.0, etc.)
+        // 3.0 Stereo + Center (FL, FR, FC) or >8ch surround layouts (FL, FR, FC, LFE, even=L, odd=R)
+        3 -> {
+          val fl = channelSamples[0]
+          val fr = channelSamples[1]
+          val fc = channelSamples[2]
+          leftSum = fl + centerWeight * fc
+          rightSum = fr + centerWeight * fc
+        }
+
         else -> {
           val fl = channelSamples[0]
           val fr = channelSamples.getOrElse(1) { 0f }
           val fc = channelSamples.getOrElse(2) { 0f }
-          leftSum = fl + centerWeight * fc
-          rightSum = fr + centerWeight * fc
-          for (c in 3 until channelCount) {
+          val lfe = channelSamples.getOrElse(3) { 0f }
+          leftSum = fl + centerWeight * fc + lfeGain * lfe
+          rightSum = fr + centerWeight * fc + lfeGain * lfe
+          for (c in 4 until channelCount) {
             val s = channelSamples[c] * 0.5f
-            if (c % 2 == 1) leftSum += s else rightSum += s
+            if (c % 2 == 0) leftSum += s else rightSum += s
           }
         }
       }
@@ -330,9 +349,11 @@ class DownmixLimiterAudioProcessor : BaseAudioProcessor() {
       // 2b. Apply calibrated headroom attenuation for multichannel summing to prevent clipping
       val headroomScale =
         when (channelCount) {
+          in 9..Int.MAX_VALUE -> 0.40f
           8, 7 -> 0.45f // ~-6.9 dB headroom for 7.1 / 6.1 master audio (loosened by ~2.2 dB)
           6, 5 -> 0.52f // ~-5.7 dB headroom for 5.1 / 5.0 surround (loosened by ~1.9 dB)
           4 -> 0.65f // ~-3.7 dB headroom for 4.0 quad (loosened by ~1.2 dB)
+          3 -> 0.70f // ~-3.1 dB headroom for 3.0 LCR
           else -> 1.0f // 2.0 Stereo keeps unity gain
         }
       leftSum *= headroomScale
@@ -349,8 +370,10 @@ class DownmixLimiterAudioProcessor : BaseAudioProcessor() {
         crossfeedHistL += bs2bAlpha * (leftSum - crossfeedHistL)
         crossfeedHistR += bs2bAlpha * (rightSum - crossfeedHistR)
 
-        val binauralL = 0.85f * leftSum + BS2B_FEED_GAIN * crossfeedHistR
-        val binauralR = 0.85f * rightSum + BS2B_FEED_GAIN * crossfeedHistL
+        val feed = BS2B_FEED_GAIN * crossfeedStrength.coerceIn(0f, 1f)
+        val norm = 1.0f / (1.0f + feed)
+        val binauralL = (leftSum + feed * crossfeedHistR) * norm
+        val binauralR = (rightSum + feed * crossfeedHistL) * norm
 
         leftSum = if (binauralL.isFinite()) binauralL else 0f
         rightSum = if (binauralR.isFinite()) binauralR else 0f
@@ -361,72 +384,148 @@ class DownmixLimiterAudioProcessor : BaseAudioProcessor() {
       if (!rightSum.isFinite()) rightSum = 0f
 
       val targetCeiling = if (isOutputFloat) TARGET_CEILING_FLOAT else TARGET_CEILING_PCM16
-      val kneeStart = targetCeiling * 0.7071f
-      val sampleMax = max(abs(leftSum), abs(rightSum))
-
-      val rawTargetGain =
-        if (sampleMax <= kneeStart) {
-          1.0f
-        } else if (sampleMax < targetCeiling) {
-          val x = (sampleMax - kneeStart) / (targetCeiling - kneeStart)
-          val linearTarget = targetCeiling / sampleMax
-          val t = x * x * (3.0f - 2.0f * x)
-          1.0f - t * (1.0f - linearTarget)
-        } else {
-          targetCeiling / sampleMax
-        }
-
-      if (rawTargetGain < currentGain) {
-        currentGain = currentGain * attackCoeff + rawTargetGain * (1.0f - attackCoeff)
-      } else {
-        currentGain = currentGain * releaseCoeff + 1.0f * (1.0f - releaseCoeff)
-        if (currentGain > 1.0f) {
-          currentGain = 1.0f
-        }
+      val (outL, outR) = processLimiterFrame(leftSum, rightSum, targetCeiling)
+      if (framesQueuedSinceFlush < lookaheadFrames) {
+        framesQueuedSinceFlush++
       }
-
-      val delayedL = delayBufferL[delayIndex]
-      val delayedR = delayBufferR[delayIndex]
-      delayBufferL[delayIndex] = leftSum
-      delayBufferR[delayIndex] = rightSum
-      delayIndex = (delayIndex + 1) % lookaheadFrames
-
-      val outL = (delayedL * currentGain).coerceIn(-targetCeiling, targetCeiling)
-      val outR = (delayedR * currentGain).coerceIn(-targetCeiling, targetCeiling)
 
       // 5. Quantize / Output Serialization
-      when (outputEncoding) {
-        C.ENCODING_PCM_FLOAT -> {
-          outputBuffer.putFloat(outL)
-          outputBuffer.putFloat(outR)
-        }
-
-        C.ENCODING_PCM_32BIT -> {
-          outputBuffer.putInt((outL * 2147483520.0f).roundToInt())
-          outputBuffer.putInt((outR * 2147483520.0f).roundToInt())
-        }
-
-        C.ENCODING_PCM_24BIT -> {
-          outputBuffer.putPacked24(outL)
-          outputBuffer.putPacked24(outR)
-        }
-
-        else -> {
-          // High-precision TPDF Dither when downscaling float/multichannel to 16-bit PCM
-          val needsDither = encoding != C.ENCODING_PCM_16BIT || channelCount > 2 || currentGain < 0.999f
-          val ditherL = if (needsDither) nextDither() - nextDither() else 0.0f
-          val ditherR = if (needsDither) nextDither() - nextDither() else 0.0f
-
-          val pcmL = (outL * 32767.0f + ditherL).roundToInt().coerceIn(-32768, 32767).toShort()
-          val pcmR = (outR * 32767.0f + ditherR).roundToInt().coerceIn(-32768, 32767).toShort()
-
-          outputBuffer.putShort(pcmL)
-          outputBuffer.putShort(pcmR)
-        }
-      }
+      val needsDither =
+        encoding != C.ENCODING_PCM_16BIT ||
+          channelCount > 2 ||
+          currentGain < 0.999f ||
+          (enableBinauralCrossfeed && enableStereoCrossfeed)
+      writeOutputFrame(outputBuffer, outputEncoding, outL, outR, needsDither)
     }
 
     outputBuffer.flip()
+  }
+
+  override fun onQueueEndOfStream() {
+    val queued = framesQueuedSinceFlush
+    if (queued <= 0) return
+
+    val channelCount = inputAudioFormat.channelCount
+    val encoding = inputAudioFormat.encoding
+    val outputEncoding = outputAudioFormat.encoding
+    val isOutputFloat = outputEncoding == C.ENCODING_PCM_FLOAT
+    val outBytesPerSample =
+      when (outputEncoding) {
+        C.ENCODING_PCM_FLOAT, C.ENCODING_PCM_32BIT -> 4
+        C.ENCODING_PCM_24BIT -> 3
+        else -> 2
+      }
+    val toDrain = lookaheadFrames
+    val outputBuffer = replaceOutputBuffer(toDrain * 2 * outBytesPerSample)
+    outputBuffer.order(ByteOrder.LITTLE_ENDIAN)
+
+    val targetCeiling = if (isOutputFloat) TARGET_CEILING_FLOAT else TARGET_CEILING_PCM16
+    val needsDither =
+      encoding != C.ENCODING_PCM_16BIT ||
+        channelCount > 2 ||
+        currentGain < 0.999f ||
+        (enableBinauralCrossfeed && enableStereoCrossfeed)
+
+    repeat(toDrain) {
+      val (outL, outR) = processLimiterFrame(0f, 0f, targetCeiling)
+      writeOutputFrame(outputBuffer, outputEncoding, outL, outR, needsDither)
+    }
+    framesQueuedSinceFlush = 0
+    outputBuffer.flip()
+  }
+
+  private fun processLimiterFrame(
+    left: Float,
+    right: Float,
+    targetCeiling: Float,
+  ): Pair<Float, Float> {
+    val sampleMax = max(abs(left), abs(right))
+    delayPeak[delayIndex] = sampleMax
+    if (sampleMax >= windowPeak) {
+      windowPeak = sampleMax
+      windowPeakIndex = delayIndex
+    } else if (windowPeakIndex == delayIndex) {
+      var maxVal = 0f
+      var maxIdx = 0
+      for (i in 0 until lookaheadFrames) {
+        val v = delayPeak[i]
+        if (v > maxVal) {
+          maxVal = v
+          maxIdx = i
+        }
+      }
+      windowPeak = maxVal
+      windowPeakIndex = maxIdx
+    }
+
+    val kneeStart = targetCeiling * 0.7071f
+    val peak = windowPeak
+    val rawTargetGain =
+      if (peak <= kneeStart) {
+        1.0f
+      } else if (peak < targetCeiling) {
+        val x = (peak - kneeStart) / (targetCeiling - kneeStart)
+        val linearTarget = targetCeiling / peak
+        val t = x * x * (3.0f - 2.0f * x)
+        1.0f - t * (1.0f - linearTarget)
+      } else {
+        targetCeiling / peak
+      }
+
+    if (rawTargetGain < currentGain) {
+      currentGain = currentGain * attackCoeff + rawTargetGain * (1.0f - attackCoeff)
+    } else {
+      currentGain = currentGain * releaseCoeff + rawTargetGain * (1.0f - releaseCoeff)
+      if (currentGain > 1.0f) {
+        currentGain = 1.0f
+      }
+    }
+
+    val delayedL = delayBufferL[delayIndex]
+    val delayedR = delayBufferR[delayIndex]
+    delayBufferL[delayIndex] = left
+    delayBufferR[delayIndex] = right
+    delayIndex = (delayIndex + 1) % lookaheadFrames
+
+    val outL = (delayedL * currentGain).coerceIn(-targetCeiling, targetCeiling)
+    val outR = (delayedR * currentGain).coerceIn(-targetCeiling, targetCeiling)
+    return outL to outR
+  }
+
+  private fun writeOutputFrame(
+    outputBuffer: ByteBuffer,
+    outputEncoding: Int,
+    outL: Float,
+    outR: Float,
+    needsDither: Boolean,
+  ) {
+    when (outputEncoding) {
+      C.ENCODING_PCM_FLOAT -> {
+        outputBuffer.putFloat(outL)
+        outputBuffer.putFloat(outR)
+      }
+
+      C.ENCODING_PCM_32BIT -> {
+        outputBuffer.putInt((outL * 2147483520.0f).roundToInt())
+        outputBuffer.putInt((outR * 2147483520.0f).roundToInt())
+      }
+
+      C.ENCODING_PCM_24BIT -> {
+        outputBuffer.putPacked24(outL)
+        outputBuffer.putPacked24(outR)
+      }
+
+      else -> {
+        val ditherL = if (needsDither) nextDither() - nextDither() else 0.0f
+        val ditherR = if (needsDither) nextDither() - nextDither() else 0.0f
+
+        val pcmL = (outL * 32767.0f + ditherL).roundToInt().coerceIn(-32768, 32767).toShort()
+        val pcmR = (outR * 32767.0f + ditherR).roundToInt().coerceIn(-32768, 32767).toShort()
+
+        outputBuffer.putShort(pcmL)
+        outputBuffer.putShort(pcmR)
+      }
+    }
   }
 
   override fun onFlush() {
@@ -435,7 +534,11 @@ class DownmixLimiterAudioProcessor : BaseAudioProcessor() {
     crossfeedHistR = 0.0f
     delayBufferL.fill(0.0f, 0, lookaheadFrames)
     delayBufferR.fill(0.0f, 0, lookaheadFrames)
+    delayPeak.fill(0.0f, 0, lookaheadFrames)
     delayIndex = 0
+    windowPeak = 0.0f
+    windowPeakIndex = 0
+    framesQueuedSinceFlush = 0
   }
 
   override fun onReset() {
@@ -444,7 +547,11 @@ class DownmixLimiterAudioProcessor : BaseAudioProcessor() {
     crossfeedHistR = 0.0f
     delayBufferL.fill(0.0f, 0, lookaheadFrames)
     delayBufferR.fill(0.0f, 0, lookaheadFrames)
+    delayPeak.fill(0.0f, 0, lookaheadFrames)
     delayIndex = 0
+    windowPeak = 0.0f
+    windowPeakIndex = 0
+    framesQueuedSinceFlush = 0
   }
 
   private fun nextDither(): Float {

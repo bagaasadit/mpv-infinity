@@ -17,6 +17,8 @@ object M3uPlaybackPolicy {
   private val m3uMimeTypes =
     setOf("application/x-mpegurl", "application/vnd.apple.mpegurl", "audio/x-mpegurl", "video/x-mpegurl")
 
+  private val m3uParamRegex = Regex("""(?:^|[?&])[^=&#]*=m3u8?(?:$|[&#])""")
+
   fun shouldExpandInApp(
     playableUri: String,
     originalUri: String?,
@@ -28,11 +30,49 @@ object M3uPlaybackPolicy {
     if (hasExistingPlaylist || hasPlaylistId) return false
     if (!looksLikeM3uForPlayback(playableUri, originalUri, fileName, mimeType)) return false
 
-    // Remote M3U/HLS URLs often need mpv's own HTTP stack, ytdl hook, cookies,
-    // headers, redirects, and stream-specific playlist handling.
-    // For IPTV-style links, we should still expand them in-app even when they are remote.
+    // Remote HLS streams (master/media .m3u8) must be handed directly to the player engine so
+    // single-use tokens, headers, redirects, and segment playlists are not pre-consumed.
+    if ((isNetworkUri(playableUri) || isNetworkUri(originalUri)) &&
+      looksLikeHlsManifest(playableUri, originalUri, fileName, mimeType)
+    ) {
+      return false
+    }
+
+    // Remote IPTV .m3u playlists and local .m3u files expand in-app into queue items.
     return true
   }
+
+  private fun looksLikeHlsManifest(
+    playableUri: String,
+    originalUri: String?,
+    fileName: String,
+    mimeType: String?,
+  ): Boolean {
+    if (mimeType?.equals("application/vnd.apple.mpegurl", ignoreCase = true) == true) return true
+    val hlsParamRegex = Regex("""(?:^|[?&])[^=&#]*=m3u8(?:$|[&#])""")
+    return listOfNotNull(playableUri, originalUri, fileName).any { candidate ->
+      val uriParts = splitUriParts(candidate.lowercase())
+      uriParts.any { part ->
+        val lowerPart = part.lowercase()
+        lowerPart.endsWith(".m3u8") ||
+          lowerPart.contains(".m3u8?") ||
+          lowerPart.contains(".m3u8#") ||
+          lowerPart.contains(".m3u8&") ||
+          hlsParamRegex.containsMatchIn(lowerPart)
+      }
+    }
+  }
+
+  private fun splitUriParts(value: String): List<String> =
+    runCatching { URI(value) }
+      .map { uri -> listOfNotNull(uri.rawPath, uri.rawQuery, uri.rawFragment) }
+      .getOrDefault(
+        listOf(
+          value.substringBefore('?').substringBefore('#'),
+          value.substringAfter('?', "").substringBefore('#'),
+          value.substringAfter('#', ""),
+        ),
+      )
 
   internal fun looksLikeM3uForPlayback(
     playableUri: String,
@@ -51,16 +91,7 @@ object M3uPlaybackPolicy {
   }
 
   private fun hasM3uMarker(value: String): Boolean {
-    val uriParts =
-      runCatching { URI(value) }
-        .map { uri -> listOfNotNull(uri.rawPath, uri.rawQuery, uri.rawFragment) }
-        .getOrDefault(
-          listOf(
-            value.substringBefore('?').substringBefore('#'),
-            value.substringAfter('?', "").substringBefore('#'),
-            value.substringAfter('#', ""),
-          ),
-        )
+    val uriParts = splitUriParts(value)
 
     return uriParts.any { part ->
       val lowerPart = part.lowercase()
@@ -72,8 +103,7 @@ object M3uPlaybackPolicy {
         lowerPart.contains(".m3u8#") ||
         lowerPart.contains(".m3u&") ||
         lowerPart.contains(".m3u8&") ||
-        lowerPart.contains("=m3u") ||
-        lowerPart.contains("=m3u8")
+        m3uParamRegex.containsMatchIn(lowerPart)
     }
   }
 

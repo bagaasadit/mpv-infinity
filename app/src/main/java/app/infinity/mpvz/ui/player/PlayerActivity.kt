@@ -363,7 +363,7 @@ class PlayerActivity :
   }
 
   private fun handleNativePlaybackError(error: PlaybackException) {
-    if (!isNativeEngineActive()) return
+    if (activeEngineMode != PlaybackEngineMode.NATIVE) return
     Log.w(TAG, "Native Media3 engine encountered error: ${error.message}, falling back to MPV", error)
     Toast.makeText(this, "Media3 playback error. Beralih ke MPV...", Toast.LENGTH_SHORT).show()
     selectEngineForCurrentVideo(PlaybackEngineMode.MPV)
@@ -715,8 +715,9 @@ class PlayerActivity :
               // erase the resume intent while Android is still dispatching a transient focus cycle.
               if (isNative) {
                 nativeEngine.setPlaying(false)
+              } else {
+                PlaybackSession.setPropertyBoolean("pause", true)
               }
-              PlaybackSession.setPropertyBoolean("pause", true)
             }
           }
 
@@ -735,8 +736,9 @@ class PlayerActivity :
               resumeOnAudioFocusGain = resumeOnAudioFocusGain || wasPlaying
               if (isNative) {
                 nativeEngine.setPlaying(false)
+              } else {
+                PlaybackSession.setPropertyBoolean("pause", true)
               }
-              PlaybackSession.setPropertyBoolean("pause", true)
             }
           }
 
@@ -768,8 +770,9 @@ class PlayerActivity :
               if (shouldResume) {
                 if (isNative) {
                   nativeEngine.setPlaying(true)
+                } else {
+                  PlaybackSession.setPropertyBoolean("pause", false)
                 }
-                PlaybackSession.setPropertyBoolean("pause", false)
               }
             }
           }
@@ -1847,7 +1850,9 @@ class PlayerActivity :
             }
           } else {
             binding.player.clipToOutline = false
-            binding.player.visibility = View.VISIBLE
+            if (activeEngineMode != PlaybackEngineMode.NATIVE) {
+              binding.player.visibility = View.VISIBLE
+            }
             if (isVideoAmbientPresentationActive) {
               binding.root.post(::updateVideoAmbientPlayerBounds)
             } else {
@@ -2216,15 +2221,17 @@ class PlayerActivity :
   fun pauseActivePlayback() {
     if (activeEngineMode == PlaybackEngineMode.NATIVE || isNativeEngineActive()) {
       nativeEngine.setPlaying(false)
+    } else {
+      PlaybackSession.setPropertyBoolean("pause", true)
     }
-    PlaybackSession.setPropertyBoolean("pause", true)
   }
 
   fun resumeActivePlayback() {
     if (activeEngineMode == PlaybackEngineMode.NATIVE || isNativeEngineActive()) {
       nativeEngine.setPlaying(true)
+    } else {
+      PlaybackSession.setPropertyBoolean("pause", false)
     }
-    PlaybackSession.setPropertyBoolean("pause", false)
   }
 
   private fun cleanupAudio() {
@@ -2542,7 +2549,7 @@ class PlayerActivity :
 
   override fun onStart() {
     super.onStart()
-    if ((!mpvInitialized && !isNativeEngineActive()) || !ownsPlaybackSession()) return
+    if ((!mpvInitialized && activeEngineMode != PlaybackEngineMode.NATIVE && !nativeEngineInitialized && !shouldDeferMpvInitAtLaunch(intent)) || !ownsPlaybackSession()) return
     MediaPlaybackService.activityForeground = true
 
     runCatching {
@@ -5503,18 +5510,38 @@ class PlayerActivity :
     val saveIdentifier = activeSaveMediaIdentifier.ifBlank { mediaIdentifier }
     if (saveIdentifier.isBlank()) return null
 
-    val nativeSnapshot = nativeEngine.snapshot.value
-    val nativeEngineActive = activeEngineMode == PlaybackEngineMode.NATIVE || isNativeEngineActive()
-    val liveNativePositionMs = maxOf(nativeEngine.currentPlayer.currentPosition, nativeEngine.lastKnownPosition).coerceAtLeast(0L)
-    val liveNativeDurationMs = nativeEngine.currentPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: nativeEngine.lastKnownDuration
+    val nativeEngineActive =
+      nativeEngineInitialized && (activeEngineMode == PlaybackEngineMode.NATIVE || isNativeEngineActive())
+    val (nativePosSeconds, nativeDurSeconds) =
+      if (nativeEngineActive) {
+        val nativeSnapshot = nativeEngine.snapshot.value
+        val currentPlayer = nativeEngine.currentPlayer
+        val hasActiveNativeItem =
+          currentPlayer.currentMediaItem != null &&
+            currentPlayer.playbackState != androidx.media3.common.Player.STATE_IDLE
+        val liveNativePositionMs =
+          if (hasActiveNativeItem) {
+            currentPlayer.currentPosition.coerceAtLeast(0L)
+          } else {
+            nativeSnapshot.positionMs.takeIf { it > 0L } ?: nativeEngine.lastKnownPosition
+          }
+        val liveNativeDurationMs =
+          currentPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+            ?: nativeSnapshot.durationMs.takeIf { it > 0L }
+            ?: nativeEngine.lastKnownDuration
+        liveNativePositionMs.coerceAtLeast(0L).toSecondsInt() to
+          liveNativeDurationMs.coerceAtLeast(0L).toSecondsInt()
+      } else {
+        0 to 0
+      }
     return PlaybackStateSnapshot(
       mediaIdentifier = saveIdentifier,
       mediaTitle = mediaTitle,
       currentPosition =
-        if (nativeEngineActive) maxOf(nativeSnapshot.positionMs, liveNativePositionMs, nativeEngine.lastKnownPositionMs).toSecondsInt()
+        if (nativeEngineActive) nativePosSeconds
         else readMpvIntSeconds("time-pos", viewModel.pos ?: 0),
       duration =
-        if (nativeEngineActive) maxOf(nativeSnapshot.durationMs, liveNativeDurationMs, nativeEngine.lastKnownDurationMs).toSecondsInt()
+        if (nativeEngineActive) nativeDurSeconds
         else readMpvIntSeconds("duration", viewModel.duration ?: 0),
       isPositionRestorePending =
         if (nativeEngineActive) {

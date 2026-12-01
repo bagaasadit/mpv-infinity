@@ -60,6 +60,8 @@ object EmbeddedArtworkCandidates {
 }
 
 internal object EmbeddedArtworkResolver {
+  private const val MAX_ARTWORK_BYTES = 8 * 1024 * 1024
+
   fun decodeArtworkUri(
     context: Context,
     artworkUri: String?,
@@ -70,10 +72,12 @@ internal object EmbeddedArtworkResolver {
     return runCatching {
       val decoded =
         when (uri.scheme?.lowercase()) {
-          null, "" -> BitmapFactory.decodeFile(artworkUri)
-          "file" -> BitmapFactory.decodeFile(uri.path)
+          null, "" -> decodeSampledFile(artworkUri)
+          "file" -> uri.path?.let(::decodeSampledFile)
           "content", "android.resource" ->
-            context.contentResolver.openInputStream(uri)?.use { input -> BitmapFactory.decodeStream(input) }
+            context.contentResolver.openInputStream(uri)?.use { input ->
+              readBoundedBytes(input, MAX_ARTWORK_BYTES)
+            }?.let(::decodeSampledBytes)
           "http", "https" -> {
             val connection = (java.net.URL(artworkUri).openConnection() as java.net.HttpURLConnection).apply {
               connectTimeout = 8000
@@ -81,8 +85,16 @@ internal object EmbeddedArtworkResolver {
               instanceFollowRedirects = true
               setRequestProperty("User-Agent", "Mozilla/5.0 (Android) MpvInfinity")
             }
-            connection.inputStream.use { input ->
-              BitmapFactory.decodeStream(input)
+            try {
+              if (connection.responseCode !in 200..299) {
+                null
+              } else {
+                connection.inputStream.use { input ->
+                  readBoundedBytes(input, MAX_ARTWORK_BYTES)
+                }?.let(::decodeSampledBytes)
+              }
+            } finally {
+              connection.disconnect()
             }
           }
           else -> null
@@ -109,13 +121,13 @@ internal object EmbeddedArtworkResolver {
       ?.firstNotNullOfOrNull { candidate ->
         candidate
           .takeIf { it.isFile && it.canRead() }
-          ?.let { BitmapFactory.decodeFile(it.path) }
+          ?.let { decodeSampledFile(it.path) }
       }
 
   fun decodeRetrieverArtwork(retriever: MediaMetadataRetriever): Bitmap? {
     retriever.embeddedPicture
-      ?.takeIf { it.isNotEmpty() }
-      ?.let { bytes -> BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
+      ?.takeIf { it.isNotEmpty() && it.size <= MAX_ARTWORK_BYTES }
+      ?.let(::decodeSampledBytes)
       ?.let { return it }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -125,5 +137,55 @@ internal object EmbeddedArtworkResolver {
     }
 
     return null
+  }
+
+  private fun decodeSampledFile(path: String): Bitmap? {
+    val file = File(path)
+    if (!file.isFile || !file.canRead()) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    val sampleSize = calculateThumbnailSampleSize(bounds.outWidth, bounds.outHeight)
+    return BitmapFactory.decodeFile(
+      path,
+      BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.RGB_565
+      },
+    )
+  }
+
+  private fun decodeSampledBytes(bytes: ByteArray): Bitmap? {
+    if (bytes.isEmpty()) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    val sampleSize = calculateThumbnailSampleSize(bounds.outWidth, bounds.outHeight)
+    return BitmapFactory.decodeByteArray(
+      bytes,
+      0,
+      bytes.size,
+      BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.RGB_565
+      },
+    )
+  }
+
+  private fun readBoundedBytes(
+    input: java.io.InputStream,
+    maxBytes: Int,
+  ): ByteArray? {
+    val output = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(8 * 1024)
+    var total = 0
+    while (true) {
+      val read = input.read(buffer)
+      if (read < 0) break
+      total += read
+      if (total > maxBytes) return null
+      output.write(buffer, 0, read)
+    }
+    return output.toByteArray()
   }
 }

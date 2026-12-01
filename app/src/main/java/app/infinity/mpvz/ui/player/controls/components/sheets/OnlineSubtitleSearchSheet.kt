@@ -17,6 +17,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -285,7 +286,13 @@ fun OnlineSubtitleSearchSheet(
                     .height(160.dp),
                 contentPadding = PaddingValues(horizontal = MaterialTheme.spacing.small),
               ) {
-                items(count = mediaSearchResults.size, key = { index -> mediaSearchResults[index].id }) { index ->
+                items(
+                  count = mediaSearchResults.size,
+                  key = { index ->
+                    val r = mediaSearchResults[index]
+                    "${r.mediaType}_${r.id}_$index"
+                  },
+                ) { index ->
                   val result = mediaSearchResults[index]
                   TmdbMediaCard(
                     result = result,
@@ -300,17 +307,18 @@ fun OnlineSubtitleSearchSheet(
             }
           }
         }
-        items(
+        itemsIndexed(
           items,
-          key = { item ->
+          key = { index, item ->
             when (item) {
-              is OnlineSubtitleItem.OnlineTrack -> item.subtitle.id ?: item.hashCode().toString()
-              is OnlineSubtitleItem.Header -> item.title
-              is OnlineSubtitleItem.Divider -> "divider"
+              is OnlineSubtitleItem.OnlineTrack ->
+                "track_${item.subtitle.provider.name}_${item.subtitle.id.orEmpty()}_${item.subtitle.url}_$index"
+              is OnlineSubtitleItem.Header -> "header_${item.title}_$index"
+              is OnlineSubtitleItem.Divider -> "divider_$index"
             }
           },
-          contentType = { item -> item.javaClass.simpleName },
-        ) { item ->
+          contentType = { _, item -> item.javaClass.simpleName },
+        ) { _, item ->
           when (item) {
             is OnlineSubtitleItem.OnlineTrack -> {
               OnlineSubtitleRow(

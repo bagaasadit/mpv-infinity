@@ -13,6 +13,7 @@ import android.content.Context
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -71,18 +72,20 @@ class AudioOutputRouter(
   private val audioManager by lazy { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
   private val handler = Handler(Looper.getMainLooper())
 
-  private val _outputRoute = MutableStateFlow(resolve())
-  val outputRoute: StateFlow<AudioOutputType> = _outputRoute.asStateFlow()
-
-  /** Last resolved route. Initialized immediately so active device is known at startup. */
+  /** Last resolved route. Initialized before [outputRoute] so [resolve] cannot observe a null field. */
   @Volatile
-  var currentOutput: AudioOutputType = _outputRoute.value
+  var currentOutput: AudioOutputType = AudioOutputType.Speaker
     private set
+
+  private val _outputRoute = MutableStateFlow(AudioOutputType.Speaker)
+  val outputRoute: StateFlow<AudioOutputType> = _outputRoute.asStateFlow()
 
   private val listeners = CopyOnWriteArrayList<(AudioOutputType) -> Unit>()
   private var deviceCallback: AudioDeviceCallback? = null
 
   init {
+    val initial = resolve()
+    _outputRoute.value = initial
     ensureCallbackRegistered()
   }
 
@@ -98,8 +101,8 @@ class AudioOutputRouter(
             notifyIfChanged()
           }
         }
-      deviceCallback = callback
       runCatching { audioManager.registerAudioDeviceCallback(callback, handler) }
+        .onSuccess { deviceCallback = callback }
         .onFailure { Log.w(TAG, "Unable to register audio device callback", it) }
     }
   }
@@ -118,20 +121,34 @@ class AudioOutputRouter(
       }
 
     val types = routed.map { it.type }.toSet()
+    val hasLeAudio =
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        (
+          AudioDeviceInfo.TYPE_BLE_HEADSET in types ||
+            AudioDeviceInfo.TYPE_BLE_SPEAKER in types ||
+            AudioDeviceInfo.TYPE_BLE_BROADCAST in types
+        )
+    val hasHearingAid =
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+        AudioDeviceInfo.TYPE_HEARING_AID in types
     val resolved =
       when {
         AudioDeviceInfo.TYPE_WIRED_HEADPHONES in types ||
           AudioDeviceInfo.TYPE_WIRED_HEADSET in types ||
           AudioDeviceInfo.TYPE_USB_HEADSET in types ||
-          AudioDeviceInfo.TYPE_USB_DEVICE in types -> AudioOutputType.WiredHeadphone
+          AudioDeviceInfo.TYPE_USB_DEVICE in types ||
+          AudioDeviceInfo.TYPE_USB_ACCESSORY in types -> AudioOutputType.WiredHeadphone
 
         AudioDeviceInfo.TYPE_BLUETOOTH_A2DP in types ||
-          AudioDeviceInfo.TYPE_BLUETOOTH_SCO in types -> AudioOutputType.Bluetooth
+          AudioDeviceInfo.TYPE_BLUETOOTH_SCO in types ||
+          hasHearingAid ||
+          hasLeAudio -> AudioOutputType.Bluetooth
 
         else -> AudioOutputType.Speaker
       }
 
     currentOutput = resolved
+    _outputRoute.value = resolved
     return resolved
   }
 

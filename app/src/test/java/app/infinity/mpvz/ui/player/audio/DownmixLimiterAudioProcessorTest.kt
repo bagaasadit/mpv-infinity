@@ -453,4 +453,196 @@ class DownmixLimiterAudioProcessorTest {
     }
     assertTrue("Expected finite recovered audio samples > 0.05f, got max=$maxObserved (count=$count)", maxObserved > 0.05f)
   }
+
+  @Test
+  fun bs2bCrossfeedPreservesUnityDcGainOnMonoLowFrequency() {
+    val bs2bProcessor = DownmixLimiterAudioProcessor().apply {
+      enableBinauralCrossfeed = true
+      enableStereoCrossfeed = true
+      outputFloatingPoint = true
+    }
+    bs2bProcessor.configure(AudioFormat(48000, 2, C.ENCODING_PCM_FLOAT))
+    bs2bProcessor.flush()
+
+    val frameCount = 400
+    val input = ByteBuffer.allocate(frameCount * 2 * 4).order(ByteOrder.LITTLE_ENDIAN)
+    repeat(frameCount) {
+      input.putFloat(0.5f)
+      input.putFloat(0.5f)
+    }
+    input.flip()
+
+    bs2bProcessor.queueInput(input)
+    val out = bs2bProcessor.output.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+    val samples = FloatArray(out.remaining())
+    out.get(samples)
+    assertEquals(frameCount * 2, samples.size)
+
+    for (sample in samples) {
+      assertTrue("BS2B DC gain must not boost mono signal above 0.52f, got $sample", sample <= 0.52f)
+    }
+
+    // Past the 120-frame lookahead + ~50-frame filter settling window, output should sit at ~0.5f.
+    for (idx in (180 * 2) until samples.size) {
+      assertTrue("Settled DC output at $idx expected in [0.45, 0.52], got ${samples[idx]}", samples[idx] in 0.45f..0.52f)
+    }
+  }
+
+  @Test
+  fun lookaheadLimiterHandlesTransientSmoothlyAndReleasesTowardTarget() {
+    val limiterProcessor = DownmixLimiterAudioProcessor().apply {
+      enableBinauralCrossfeed = true
+      enableStereoCrossfeed = true
+      outputFloatingPoint = true
+    }
+    limiterProcessor.configure(AudioFormat(48000, 2, C.ENCODING_PCM_FLOAT))
+    limiterProcessor.flush()
+
+    val totalFrames = 150 + 5 + 3000
+    val input = ByteBuffer.allocate(totalFrames * 2 * 4).order(ByteOrder.LITTLE_ENDIAN)
+    repeat(150) {
+      input.putFloat(0.2f)
+      input.putFloat(0.2f)
+    }
+    repeat(5) {
+      input.putFloat(2.0f)
+      input.putFloat(2.0f)
+    }
+    repeat(3000) {
+      input.putFloat(1.2f)
+      input.putFloat(1.2f)
+    }
+    input.flip()
+
+    limiterProcessor.queueInput(input)
+    val out = limiterProcessor.output.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+    val samples = FloatArray(out.remaining())
+    out.get(samples)
+
+    for (sample in samples) {
+      assertTrue("Limiter sample $sample exceeded ceiling 0.845f", kotlin.math.abs(sample) <= 0.845f)
+    }
+
+    // Last 100 frames should have released cleanly to the -1.5 dBFS sustained ceiling (~0.8414f).
+    val tailStart = (totalFrames - 100) * 2
+    for (idx in tailStart until samples.size) {
+      assertTrue("Sustained overdrive tail expected in [0.78, 0.845], got ${samples[idx]}", samples[idx] in 0.78f..0.845f)
+    }
+  }
+
+  @Test
+  fun eosDrainsLookaheadDelayBuffer() {
+    val eosProcessor = DownmixLimiterAudioProcessor().apply {
+      enableStereoCrossfeed = true
+      outputFloatingPoint = true
+    }
+    eosProcessor.configure(AudioFormat(48000, 2, C.ENCODING_PCM_FLOAT))
+    eosProcessor.flush()
+
+    val frameCount = 50
+    val input = ByteBuffer.allocate(frameCount * 2 * 4).order(ByteOrder.LITTLE_ENDIAN)
+    repeat(frameCount) {
+      input.putFloat(0.4f)
+      input.putFloat(0.4f)
+    }
+    input.flip()
+
+    eosProcessor.queueInput(input)
+    val initialOut = eosProcessor.output.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+    while (initialOut.hasRemaining()) {
+      assertEquals("Pre-EOS output within lookahead window should still be delayed zero", 0.0f, initialOut.get(), 1e-6f)
+    }
+
+    eosProcessor.queueEndOfStream()
+    val eosOut = eosProcessor.output.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+    assertTrue("EOS output must drain delayed samples", eosOut.hasRemaining())
+
+    var emittedNonZero = 0
+    while (eosOut.hasRemaining()) {
+      val s = eosOut.get()
+      assertTrue("EOS sample must be finite", s.isFinite())
+      if (s > 0.30f) emittedNonZero++
+    }
+    assertTrue("Expected at least 50 delayed samples to drain on EOS, got $emittedNonZero", emittedNonZero >= 50)
+  }
+
+  @Test
+  fun overEightChannelDownmixRoutesLfeEquallyAndPreservesLeftRightPolarity() {
+    val lfeProcessor = DownmixLimiterAudioProcessor().apply {
+      enableLfeMixing = true
+      enableBinauralCrossfeed = false
+      outputFloatingPoint = true
+    }
+    lfeProcessor.configure(AudioFormat(48000, 10, C.ENCODING_PCM_FLOAT))
+    lfeProcessor.flush()
+
+    val frames = 200
+    val lfeInput = ByteBuffer.allocate(frames * 10 * 4).order(ByteOrder.LITTLE_ENDIAN)
+    repeat(frames) {
+      for (c in 0 until 10) {
+        lfeInput.putFloat(if (c == 3) 0.5f else 0f)
+      }
+    }
+    lfeInput.flip()
+    lfeProcessor.queueInput(lfeInput)
+    val lfeOut = lfeProcessor.output.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+    var maxLfeL = 0f
+    var maxLfeDiff = 0f
+    while (lfeOut.remaining() >= 2) {
+      val l = lfeOut.get()
+      val r = lfeOut.get()
+      if (l > maxLfeL) maxLfeL = l
+      val diff = kotlin.math.abs(l - r)
+      if (diff > maxLfeDiff) maxLfeDiff = diff
+    }
+    assertTrue("10ch LFE should feed both L and R", maxLfeL > 0.05f)
+    assertTrue("10ch LFE must route equally to L and R (diff=$maxLfeDiff)", maxLfeDiff < 1e-4f)
+
+    val surroundProcessor = DownmixLimiterAudioProcessor().apply {
+      enableLfeMixing = false
+      enableBinauralCrossfeed = false
+      outputFloatingPoint = true
+    }
+    surroundProcessor.configure(AudioFormat(48000, 10, C.ENCODING_PCM_FLOAT))
+    surroundProcessor.flush()
+
+    // Channel 4 (even index >= 4) must route exclusively to Left.
+    val ch4Input = ByteBuffer.allocate(frames * 10 * 4).order(ByteOrder.LITTLE_ENDIAN)
+    repeat(frames) {
+      for (c in 0 until 10) {
+        ch4Input.putFloat(if (c == 4) 0.5f else 0f)
+      }
+    }
+    ch4Input.flip()
+    surroundProcessor.queueInput(ch4Input)
+    val ch4Out = surroundProcessor.output.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+    var ch4MaxL = 0f
+    var ch4MaxR = 0f
+    while (ch4Out.remaining() >= 2) {
+      ch4MaxL = maxOf(ch4MaxL, kotlin.math.abs(ch4Out.get()))
+      ch4MaxR = maxOf(ch4MaxR, kotlin.math.abs(ch4Out.get()))
+    }
+    assertTrue("ch4 must route to Left ($ch4MaxL)", ch4MaxL > 0.05f)
+    assertTrue("ch4 must not leak to Right ($ch4MaxR)", ch4MaxR < 1e-4f)
+
+    // Channel 5 (odd index >= 4) must route exclusively to Right.
+    surroundProcessor.flush()
+    val ch5Input = ByteBuffer.allocate(frames * 10 * 4).order(ByteOrder.LITTLE_ENDIAN)
+    repeat(frames) {
+      for (c in 0 until 10) {
+        ch5Input.putFloat(if (c == 5) 0.5f else 0f)
+      }
+    }
+    ch5Input.flip()
+    surroundProcessor.queueInput(ch5Input)
+    val ch5Out = surroundProcessor.output.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+    var ch5MaxL = 0f
+    var ch5MaxR = 0f
+    while (ch5Out.remaining() >= 2) {
+      ch5MaxL = maxOf(ch5MaxL, kotlin.math.abs(ch5Out.get()))
+      ch5MaxR = maxOf(ch5MaxR, kotlin.math.abs(ch5Out.get()))
+    }
+    assertTrue("ch5 must route to Right ($ch5MaxR)", ch5MaxR > 0.05f)
+    assertTrue("ch5 must not leak to Left ($ch5MaxL)", ch5MaxL < 1e-4f)
+  }
 }

@@ -21,14 +21,21 @@ internal object MatroskaEmbeddedArtworkExtractor {
   private const val ID_FILE_NAME = 0x466EL
   private const val ID_FILE_MIME_TYPE = 0x4660L
   private const val ID_FILE_DATA = 0x465CL
-  private const val MAX_ATTACHMENT_BYTES = 20L * 1024L * 1024L
+  private const val MAX_ATTACHMENT_BYTES = 8L * 1024L * 1024L
   private const val MAX_DEPTH = 4
+  private const val MAX_ELEMENTS_VISITED = 4096
 
   fun decode(path: String?): Bitmap? {
     val localPath = path?.toLocalFilePath()?.takeIf { it.hasMatroskaExtension() } ?: return null
     return runCatching {
       RandomAccessFile(localPath, "r").use { file ->
-        findArtwork(file, start = 0L, end = file.length(), depth = 0)?.decode(file)
+        findArtwork(
+          file = file,
+          start = 0L,
+          end = file.length(),
+          depth = 0,
+          visitedCount = intArrayOf(0),
+        )?.decode(file)
       }
     }.getOrNull()
   }
@@ -38,11 +45,13 @@ internal object MatroskaEmbeddedArtworkExtractor {
     start: Long,
     end: Long,
     depth: Int,
+    visitedCount: IntArray,
   ): Attachment? {
     if (depth > MAX_DEPTH) return null
 
     var position = start
     while (position < end - 2) {
+      if (++visitedCount[0] > MAX_ELEMENTS_VISITED) return null
       file.seek(position)
       val header = readElementHeader(file) ?: return null
       val dataEnd = header.dataEnd(end)
@@ -50,7 +59,7 @@ internal object MatroskaEmbeddedArtworkExtractor {
 
       when (header.id) {
         ID_SEGMENT, ID_ATTACHMENTS ->
-          findArtwork(file, header.dataOffset, dataEnd, depth + 1)?.let { return it }
+          findArtwork(file, header.dataOffset, dataEnd, depth + 1, visitedCount)?.let { return it }
         ID_ATTACHED_FILE ->
           parseAttachedFile(file, header.dataOffset, dataEnd)?.let { return it }
       }
@@ -100,6 +109,7 @@ internal object MatroskaEmbeddedArtworkExtractor {
 
   private fun Attachment.decode(file: RandomAccessFile): Bitmap? {
     if (dataOffset < 0 || dataSize <= 0 || dataSize > MAX_ATTACHMENT_BYTES) return null
+    if (dataOffset + dataSize > file.length()) return null
     val bytes = ByteArray(dataSize.toInt())
     file.seek(dataOffset)
     file.readFully(bytes)

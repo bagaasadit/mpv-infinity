@@ -807,17 +807,17 @@ object MediaInfoParser {
     val p1 = parse(name1)
     val p2 = parse(name2)
 
-    val s1 = p1.season
-    val s2 = p2.season
-    if (s1 != null && s2 != null && s1 != s2) {
-      return s1.compareTo(s2)
-    }
+    val hasEp1 = p1.season != null || p1.episode != null
+    val hasEp2 = p2.season != null || p2.episode != null
+    if (hasEp1 != hasEp2) return if (hasEp1) -1 else 1
 
-    val e1 = p1.episode
-    val e2 = p2.episode
-    if (e1 != null && e2 != null && e1 != e2) {
-      return e1.compareTo(e2)
-    }
+    val s1 = p1.season ?: Int.MAX_VALUE
+    val s2 = p2.season ?: Int.MAX_VALUE
+    if (s1 != s2) return s1.compareTo(s2)
+
+    val e1 = p1.episode ?: Int.MAX_VALUE
+    val e2 = p2.episode ?: Int.MAX_VALUE
+    if (e1 != e2) return e1.compareTo(e2)
 
     val natural = SortUtils.NaturalOrderComparator.DEFAULT.compare(name1, name2)
     if (natural != 0) return natural

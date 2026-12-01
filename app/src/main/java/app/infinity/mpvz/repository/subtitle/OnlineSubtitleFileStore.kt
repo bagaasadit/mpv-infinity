@@ -59,7 +59,13 @@ class OnlineSubtitleFileStore(
     if (SubtitleArchiveExtractor.looksLikeHtml(rawPayload)) {
       throw IllegalStateException("Downloaded file is HTML, not a subtitle")
     }
-    val payload = normalizeSubtitleEncoding(rawPayload, extension)
+    val payload =
+      normalizeSubtitleEncoding(
+        rawBytes = rawPayload,
+        extension = extension,
+        declaredEncoding = subtitle.encoding,
+        language = subtitle.language ?: subtitle.displayLanguage,
+      )
 
     val saveFolderUri = preferences.subtitleSaveFolder.get()
     val folderName = ChecksumUtils.getCRC32(mediaTitle)
@@ -194,58 +200,118 @@ class OnlineSubtitleFileStore(
       else -> "application/octet-stream"
     }
 
-  private fun normalizeSubtitleEncoding(rawBytes: ByteArray, extension: String): ByteArray {
-    if (extension !in STANDARD_SUBTITLE_EXTENSIONS) return rawBytes
-    if (rawBytes.isEmpty()) return rawBytes
+  companion object {
+    internal fun normalizeSubtitleEncoding(
+      rawBytes: ByteArray,
+      extension: String,
+      declaredEncoding: String? = null,
+      language: String? = null,
+    ): ByteArray {
+      if (extension !in STANDARD_SUBTITLE_EXTENSIONS) return rawBytes
+      if (rawBytes.isEmpty()) return rawBytes
 
-    // 1. Check for UTF-8 Byte Order Mark (BOM: EF BB BF)
-    if (rawBytes.size >= 3 &&
-      rawBytes[0] == 0xEF.toByte() &&
-      rawBytes[1] == 0xBB.toByte() &&
-      rawBytes[2] == 0xBF.toByte()
-    ) {
-      return rawBytes.copyOfRange(3, rawBytes.size)
-    }
+      // 1. Check for UTF-8 Byte Order Mark (BOM: EF BB BF)
+      if (rawBytes.size >= 3 &&
+        rawBytes[0] == 0xEF.toByte() &&
+        rawBytes[1] == 0xBB.toByte() &&
+        rawBytes[2] == 0xBF.toByte()
+      ) {
+        return rawBytes.copyOfRange(3, rawBytes.size)
+      }
 
-    // 2. Check for UTF-16LE BOM (FF FE)
-    if (rawBytes.size >= 2 && rawBytes[0] == 0xFF.toByte() && rawBytes[1] == 0xFE.toByte()) {
+      // 2. Check for UTF-16LE BOM (FF FE)
+      if (rawBytes.size >= 2 && rawBytes[0] == 0xFF.toByte() && rawBytes[1] == 0xFE.toByte()) {
+        return runCatching {
+          String(rawBytes, 2, rawBytes.size - 2, Charsets.UTF_16LE).toByteArray(Charsets.UTF_8)
+        }.getOrDefault(rawBytes)
+      }
+
+      // 3. Check for UTF-16BE BOM (FE FF)
+      if (rawBytes.size >= 2 && rawBytes[0] == 0xFE.toByte() && rawBytes[1] == 0xFF.toByte()) {
+        return runCatching {
+          String(rawBytes, 2, rawBytes.size - 2, Charsets.UTF_16BE).toByteArray(Charsets.UTF_8)
+        }.getOrDefault(rawBytes)
+      }
+
+      // 4. Verify if rawBytes is already valid UTF-8
+      val utf8Decoder = Charsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+
+      try {
+        utf8Decoder.decode(ByteBuffer.wrap(rawBytes))
+        return rawBytes
+      } catch (_: Exception) {
+        // Non-UTF-8 byte sequence; resolve charset from declared metadata or subtitle language.
+      }
+
+      val legacyCharset = resolveLegacySubtitleCharset(declaredEncoding, language) ?: return rawBytes
       return runCatching {
-        String(rawBytes, 2, rawBytes.size - 2, Charsets.UTF_16LE).toByteArray(Charsets.UTF_8)
-      }.getOrDefault(rawBytes)
+        val decoder =
+          legacyCharset.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        decoder.decode(ByteBuffer.wrap(rawBytes)).toString().toByteArray(Charsets.UTF_8)
+      }.getOrElse {
+        runCatching {
+          String(rawBytes, legacyCharset).toByteArray(Charsets.UTF_8)
+        }.getOrDefault(rawBytes)
+      }
     }
 
-    // 3. Check for UTF-16BE BOM (FE FF)
-    if (rawBytes.size >= 2 && rawBytes[0] == 0xFE.toByte() && rawBytes[1] == 0xFF.toByte()) {
+    private fun resolveLegacySubtitleCharset(
+      declaredEncoding: String?,
+      language: String?,
+    ): Charset? {
+      val explicit = declaredEncoding?.trim()?.takeIf { it.isNotEmpty() }
+      if (explicit != null && !explicit.equals("utf-8", true) && !explicit.equals("utf8", true)) {
+        val resolvedExplicit = runCatching {
+          if (Charset.isSupported(explicit)) Charset.forName(explicit) else null
+        }.getOrNull()
+        if (resolvedExplicit != null) return resolvedExplicit
+      }
+
+      val normalizedLang = language?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+      val charsetName =
+        if (normalizedLang in setOf("zh-tw", "zh-hk", "zh-hant", "cht", "zh_tw", "zh_hk")) {
+          "Big5"
+        } else {
+          when (normalizedLang.substringBefore('-').substringBefore('_')) {
+            "ru", "uk", "be", "bg", "sr", "mk", "rus", "ukr", "bul", "russian" -> "windows-1251"
+            "ar", "fa", "ur", "ara", "fas", "per", "urd", "arabic", "persian" -> "windows-1256"
+            "ja", "jp", "jpn", "japanese" -> "Shift_JIS"
+            "zh", "zho", "chi", "chs", "chinese" -> "GB18030"
+            "ko", "kor", "korean" -> "EUC-KR"
+            "el", "ell", "gre", "greek" -> "windows-1253"
+            "tr", "tur", "turkish" -> "windows-1254"
+            "he", "iw", "heb", "hebrew" -> "windows-1255"
+            "th", "tha", "thai" -> "TIS-620"
+            "vi", "vie", "vietnamese" -> "windows-1258"
+            "pl", "pol", "cs", "ces", "cze", "hu", "hun", "ro", "ron", "rum",
+            "hr", "hrv", "sk", "slk", "slo", "sl", "slv", "polish", "czech",
+            "hungarian", "romanian", "croatian", "slovak", "slovenian",
+            -> "windows-1250"
+            "en", "eng", "es", "spa", "fr", "fra", "fre", "de", "deu", "ger",
+            "it", "ita", "pt", "por", "nl", "nld", "dut", "sv", "swe", "no",
+            "nor", "nb", "nn", "da", "dan", "fi", "fin", "id", "ind", "ms",
+            "msa", "may", "is", "isl", "ca", "cat", "gl", "eu", "english",
+            "spanish", "french", "german", "italian", "portuguese", "dutch",
+            "indonesian",
+            -> "windows-1252"
+            else -> null
+          }
+        } ?: return null
+
       return runCatching {
-        String(rawBytes, 2, rawBytes.size - 2, Charsets.UTF_16BE).toByteArray(Charsets.UTF_8)
-      }.getOrDefault(rawBytes)
+        if (Charset.isSupported(charsetName)) Charset.forName(charsetName) else null
+      }.getOrNull()
     }
 
-    // 4. Verify if rawBytes is already valid UTF-8
-    val utf8Decoder = Charsets.UTF_8.newDecoder()
-      .onMalformedInput(CodingErrorAction.REPORT)
-      .onUnmappableCharacter(CodingErrorAction.REPORT)
-
-    try {
-      utf8Decoder.decode(ByteBuffer.wrap(rawBytes))
-      return rawBytes
-    } catch (_: Exception) {
-      // High-byte character encoding detected (e.g. Windows-1252 / ISO-8859-1)
-    }
-
-    // 5. Decode from Windows-1252 / ANSI and re-encode to clean UTF-8
-    return runCatching {
-      val decoded = String(rawBytes, Charset.forName("windows-1252"))
-      decoded.toByteArray(Charsets.UTF_8)
-    }.getOrDefault(rawBytes)
-  }
-
-  private companion object {
-    val STANDARD_SUBTITLE_EXTENSIONS = setOf("srt", "ass", "ssa", "vtt", "sub")
-    val STRIPPED_FILE_EXTENSIONS =
+    private val STANDARD_SUBTITLE_EXTENSIONS = setOf("srt", "ass", "ssa", "vtt", "sub")
+    private val STRIPPED_FILE_EXTENSIONS =
       STANDARD_SUBTITLE_EXTENSIONS +
         setOf("zip", "rar", "7z", "txt", "mkv", "mp4", "avi", "mov", "wmv", "flv", "webm", "m4v", "ts")
-    val GENERIC_SUBTITLE_NAMES =
+    private val GENERIC_SUBTITLE_NAMES =
       setOf(
         "sub",
         "subs",
@@ -274,7 +340,7 @@ class OnlineSubtitleFileStore(
         "por",
         "portuguese",
       )
-    const val MAX_FILE_PART_LENGTH = 80
-    const val MAX_FILE_STEM_LENGTH = 180
+    private const val MAX_FILE_PART_LENGTH = 80
+    private const val MAX_FILE_STEM_LENGTH = 180
   }
 }

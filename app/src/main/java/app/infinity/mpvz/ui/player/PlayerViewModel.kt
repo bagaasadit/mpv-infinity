@@ -23,6 +23,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import `is`.xyz.mpv.MPVNode
 import android.provider.OpenableColumns
@@ -1058,7 +1059,9 @@ class PlayerViewModel : ViewModel(),
     if (shouldDownmixToStereo) {
       filterList.add("lavfi=[aformat=channel_layouts=stereo]")
     }
-    filterList.add("lavfi=[alimiter=level_in=1:level_out=1:limit=0.944:attack=5:release=60:asc=1:asc_level=0.5]")
+    if (filterList.isNotEmpty()) {
+      filterList.add("lavfi=[alimiter=level_in=1:level_out=1:limit=0.944:attack=5:release=60:asc=1:asc_level=0.5]")
+    }
 
     val afString = filterList.joinToString(",")
     PlaybackSession.setPropertyString("af", afString)
@@ -1682,7 +1685,7 @@ class PlayerViewModel : ViewModel(),
         val routeChanged = lastHandledMpvRoute != null && lastHandledMpvRoute != route
         lastHandledMpvRoute = route
         if (routeChanged) {
-          runCatching { PlaybackSession.command("audio-reinit") }
+          runCatching { PlaybackSession.command("ao-reload") }
         }
       }
     }
@@ -2416,7 +2419,7 @@ class PlayerViewModel : ViewModel(),
     silent: Boolean = false,
   ) {
     if (select) {
-      val resolvedTarget = uri.resolveUri(appContext) ?: uri.toString()
+      val resolvedTarget = uri.resolveUri(appContext, allowFdFallback = false) ?: uri.toString()
       pendingIntentSelectedSubtitleUri = resolvedTarget
     }
     subtitleAddMutex.withLock {
@@ -2456,9 +2459,6 @@ class PlayerViewModel : ViewModel(),
           }
         }
 
-        val mpvPath = uri.resolveUri(appContext) ?: uri.toString()
-        val mode = if (select) "select" else "auto"
-
         if (nativeActive) {
           val attached = withContext(Dispatchers.Main) { host.nativeAddSubtitle(uri, select) }
           if (!attached) throw Exception("Native subtitle renderer is not ready")
@@ -2470,9 +2470,21 @@ class PlayerViewModel : ViewModel(),
           return@withLock
         }
 
+        val mpvPath = uri.resolveUri(appContext) ?: uri.toString()
+        val freshlyDetachedFd = mpvPath.startsWith("fd://") && mpvPath != uriString
+        fun closeUnusedSubtitleFd() {
+          if (freshlyDetachedFd) {
+            mpvPath.removePrefix("fd://").toIntOrNull()?.let { fd ->
+              runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+            }
+          }
+        }
+        val mode = if (select) "select" else "auto"
+
         // Check if MPV already auto-loaded this subtitle (prevents duplication)
         val existingTrack = subtitleTracks.value.find { it.externalFilename == mpvPath }
         if (existingTrack != null) {
+          closeUnusedSubtitleFd()
           android.util.Log.d("PlayerViewModel", "Subtitle already loaded by MPV, skipping sub-add: $mpvPath")
           if (select) {
             withContext(Dispatchers.Main) {
@@ -2486,15 +2498,20 @@ class PlayerViewModel : ViewModel(),
           return@withLock
         }
 
+        try {
+          withContext(Dispatchers.Main) {
+            PlaybackSession.command("sub-add", mpvPath, mode)
+            if (select) {
+              runCatching { PlaybackSession.setPropertyString("secondary-sid", "no") }
+            }
+          }
+        } catch (t: Throwable) {
+          closeUnusedSubtitleFd()
+          throw t
+        }
+
         // Store mapping for reliable physical deletion later
         mpvPathToUriMap[mpvPath] = uri.toString()
-
-        withContext(Dispatchers.Main) {
-          PlaybackSession.command("sub-add", mpvPath, mode)
-          if (select) {
-            runCatching { PlaybackSession.setPropertyString("secondary-sid", "no") }
-          }
-        }
 
         // Track external subtitle URI for persistence
         if (!_externalSubtitles.contains(uriString)) {

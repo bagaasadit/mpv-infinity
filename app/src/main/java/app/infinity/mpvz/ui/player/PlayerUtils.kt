@@ -96,18 +96,24 @@ private fun Uri.tryFileDescriptorPath(
 ): String? =
   runCatching {
     val pfd = context.contentResolver.openFileDescriptor(this, "r") ?: return null
-    val path = Utils.findRealPath(pfd.fd)
-    if (path != null && File(path).canRead()) {
-      pfd.close()
-      Log.d(TAG, "Resolved via file descriptor: $path")
-      path
-    } else if (allowFdFallback) {
-      val fd = pfd.detachFd()
-      Log.d(TAG, "Using file descriptor fallback (fd://$fd) for $this")
-      "fd://$fd"
-    } else {
-      pfd.close()
-      null
+    var detached = false
+    try {
+      val path = Utils.findRealPath(pfd.fd)
+      if (path != null && File(path).canRead()) {
+        Log.d(TAG, "Resolved via file descriptor: $path")
+        path
+      } else if (allowFdFallback) {
+        val fd = pfd.detachFd()
+        detached = true
+        Log.d(TAG, "Using file descriptor fallback (fd://$fd) for $this")
+        "fd://$fd"
+      } else {
+        null
+      }
+    } finally {
+      if (!detached) {
+        runCatching { pfd.close() }
+      }
     }
   }.getOrNull()
 

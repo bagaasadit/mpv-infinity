@@ -80,6 +80,7 @@ import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import app.infinity.mpvz.preferences.AudioPreferences
 import app.infinity.mpvz.preferences.PlayerPreferences
+import app.infinity.mpvz.preferences.SubtitlesPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -158,6 +159,7 @@ class NativeMedia3Engine(
 ) : KoinComponent {
   private val audioPreferences: AudioPreferences by inject()
   private val playerPreferences: PlayerPreferences by inject()
+  private val subtitlesPreferences: SubtitlesPreferences by inject()
   private val okHttpClient: OkHttpClient by inject()
   private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private val loopHandler = Handler(Looper.getMainLooper())
@@ -228,6 +230,7 @@ class NativeMedia3Engine(
       enableBinauralCrossfeed = !isSpeaker
       enableStereoCrossfeed = !isSpeaker
       enableLfeMixing = !isSpeaker
+      crossfeedStrength = newOutput.crossfeedStrength
     }
 
     val prevIsSpeaker = previousRoute == AudioOutputType.Speaker
@@ -799,9 +802,26 @@ class NativeMedia3Engine(
   private fun autoSelectBestSubtitleTrack(tracks: Tracks) {
     if (hasUserManuallySelectedSubtitle || hasAutoSelectedSubtitleForCurrentItem ||
         pendingExternalSelectionId != null || hasIntentExplicitSubtitleSelection) return
+    if (!subtitlesPreferences.autoEnableSubtitles.get()) {
+      hasAutoSelectedSubtitleForCurrentItem = true
+      selectedNativeSubtitleKey = null
+      player.trackSelectionParameters = player.trackSelectionParameters
+        .buildUpon()
+        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        .build()
+      publishSnapshot()
+      return
+    }
     val textGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
     if (textGroups.isEmpty()) return
     hasAutoSelectedSubtitleForCurrentItem = true
+
+    val preferredLangs =
+      subtitlesPreferences.preferredLanguages.get()
+        .split(",")
+        .map { it.trim().lowercase() }
+        .filter { it.isNotBlank() }
 
     var bestGroup: Tracks.Group? = null
     var bestTrackIndex = -1
@@ -810,7 +830,7 @@ class NativeMedia3Engine(
     for (group in textGroups) {
       for (i in 0 until group.length) {
         val format = group.getTrackFormat(i)
-        val score = scoreSubtitleTrack(format, group)
+        val score = scoreSubtitleTrack(format, group, preferredLangs)
         if (score > highestScore) {
           highestScore = score
           bestGroup = group
@@ -821,7 +841,7 @@ class NativeMedia3Engine(
 
     if (bestGroup != null && bestTrackIndex >= 0 && highestScore > -10000) {
       if (!bestGroup.isTrackSelected(bestTrackIndex)) {
-        Log.i(logTag, "Auto-selected optimal English subtitle track: ${bestGroup.getTrackFormat(bestTrackIndex).label} (score=$highestScore)")
+        Log.i(logTag, "Auto-selected optimal subtitle track: ${bestGroup.getTrackFormat(bestTrackIndex).label} (score=$highestScore)")
         selectedNativeSubtitleKey = tracks.groups.indexOf(bestGroup) to bestTrackIndex
         player.trackSelectionParameters = player.trackSelectionParameters
           .buildUpon()
@@ -834,7 +854,28 @@ class NativeMedia3Engine(
     }
   }
 
-  private fun scoreSubtitleTrack(format: androidx.media3.common.Format, group: Tracks.Group? = null): Int {
+  private fun languageAliases(code: String): Set<String> =
+    when (code.lowercase().substringBefore('-').substringBefore('_')) {
+      "en", "eng", "enm", "english" -> setOf("en", "eng", "enm", "english")
+      "id", "ind", "in", "indonesian", "bahasa" -> setOf("id", "ind", "in", "indonesian", "bahasa")
+      "ja", "jpn", "jp", "japanese" -> setOf("ja", "jpn", "jp", "japanese")
+      "es", "spa", "spanish" -> setOf("es", "spa", "spanish")
+      "fr", "fra", "fre", "french" -> setOf("fr", "fra", "fre", "french")
+      "de", "deu", "ger", "german" -> setOf("de", "deu", "ger", "german")
+      "pt", "por", "portuguese" -> setOf("pt", "por", "portuguese")
+      "ru", "rus", "russian" -> setOf("ru", "rus", "russian")
+      "zh", "zho", "chi", "chs", "cht", "chinese" -> setOf("zh", "zho", "chi", "chs", "cht", "chinese")
+      "ar", "ara", "arabic" -> setOf("ar", "ara", "arabic")
+      "ko", "kor", "korean" -> setOf("ko", "kor", "korean")
+      "hi", "hin", "hindi" -> setOf("hi", "hin", "hindi")
+      else -> setOf(code.lowercase())
+    }
+
+  private fun scoreSubtitleTrack(
+    format: androidx.media3.common.Format,
+    group: Tracks.Group? = null,
+    preferredLangs: List<String> = emptyList(),
+  ): Int {
     var score = 0
     val label = (format.label ?: "").lowercase()
     val mime = (format.sampleMimeType ?: "").lowercase()
@@ -843,17 +884,32 @@ class NativeMedia3Engine(
     val lang = (format.language ?: "").lowercase()
     val combinedType = "$mime $codecs $containerMime $label"
 
-    // External tracks (from Stremio or downloaded) get top priority if they are English
+    // External tracks (from Stremio or downloaded) get top priority when matching preferences
     val isExternal = group?.mediaTrackGroup?.id?.startsWith("external:") == true ||
       format.id?.startsWith("external:") == true ||
       activeSubtitleUris.containsKey(group?.mediaTrackGroup?.id) ||
       activeSubtitleUris.containsKey(format.id)
 
-    // English check
-    val isEnglish = lang in setOf("eng", "en", "enm") ||
-                    listOf("english", "eng", "inglés", "ingles", "anglais").any { label.contains(it) } ||
-                    (isExternal && lang.isBlank())
-    if (!isEnglish) return -50000
+    if (preferredLangs.isNotEmpty()) {
+      val langBase = lang.substringBefore('-').substringBefore('_')
+      val labelTokens = label.split(Regex("[^a-z0-9]+")).filter { it.isNotBlank() }.toSet()
+      val matchedIdx =
+        preferredLangs.indexOfFirst { pref ->
+          val aliases = languageAliases(pref)
+          (lang.isNotBlank() && (lang == pref || langBase in aliases)) ||
+            aliases.any { it in labelTokens }
+        }
+      if (matchedIdx >= 0) {
+        score += 5000 - (matchedIdx.coerceAtMost(9) * 500)
+      } else if (!(isExternal && lang.isBlank())) {
+        return -50000
+      }
+    } else {
+      val isEnglish = lang in setOf("eng", "en", "enm") ||
+                      listOf("english", "eng", "inglés", "ingles", "anglais").any { label.contains(it) } ||
+                      (isExternal && lang.isBlank())
+      if (!isEnglish) return -50000
+    }
 
     if (isExternal) {
       score += 20000
@@ -1178,13 +1234,31 @@ class NativeMedia3Engine(
       italic -> android.graphics.Typeface.ITALIC
       else -> android.graphics.Typeface.NORMAL
     }
+    val requestedFamily = fontFamily?.takeIf { it.isNotBlank() }
+    val customTypeface =
+      requestedFamily?.let { name ->
+        val fontsDir = File(appContext.filesDir, "fonts")
+        val match =
+          fontsDir.listFiles()?.firstOrNull { file ->
+            file.isFile &&
+              (file.extension.equals("ttf", ignoreCase = true) || file.extension.equals("otf", ignoreCase = true)) &&
+              (file.nameWithoutExtension.equals(name, ignoreCase = true) || file.name.equals(name, ignoreCase = true))
+          }
+        match?.let { file ->
+          runCatching {
+            val base = android.graphics.Typeface.createFromFile(file)
+            android.graphics.Typeface.create(base, typefaceStyle)
+          }.getOrNull()
+        }
+      }
+    val resolvedTypeface = customTypeface ?: android.graphics.Typeface.create(requestedFamily, typefaceStyle)
     subtitleStyle = CaptionStyleCompat(
       textColor,
       backgroundColor,
       android.graphics.Color.TRANSPARENT,
       CaptionStyleCompat.EDGE_TYPE_OUTLINE,
       borderColor,
-      android.graphics.Typeface.create(fontFamily?.takeIf { it.isNotBlank() }, typefaceStyle),
+      resolvedTypeface,
     )
     loopHandler.removeCallbacks(subtitleStyleRunnable)
     loopHandler.removeCallbacks(subtitleViewRunnable)
@@ -1240,14 +1314,17 @@ class NativeMedia3Engine(
     hasUserManuallySelectedSubtitle = false
     this.hasIntentExplicitSubtitleSelection = hasExplicitSubtitleSelection
     lastKnownDurationMs = 0L
+    loopHandler.removeCallbacks(seekRunnable)
+    pendingSeekPositionMs = null
+    selectedNativeSubtitleKey = null
     if (startPositionMs > 0L) {
       lastKnownPositionMs = startPositionMs
       pendingInitialSeekPositionMs = startPositionMs
-      pendingSeekPositionMs = startPositionMs
       pendingSeekDisplayPositionMs = startPositionMs
     } else {
       lastKnownPositionMs = 0L
       pendingInitialSeekPositionMs = null
+      pendingSeekDisplayPositionMs = null
     }
     videoDecoderName = null
     audioDecoderName = null
@@ -1310,6 +1387,12 @@ class NativeMedia3Engine(
         }
       }
     }
+    attachedView?.let { view ->
+      view.scaleX = 1f
+      view.scaleY = 1f
+      view.translationX = 0f
+      view.translationY = 0f
+    }
     (attachedView?.videoSurfaceView as? android.view.SurfaceView)?.let { surface ->
       surface.scaleX = 1f
       surface.scaleY = 1f
@@ -1318,10 +1401,15 @@ class NativeMedia3Engine(
       loopHandler.removeCallbacks(it)
       pendingAudioRouteRestoreRunnable = null
     }
-    preRenegotiationTrackParams?.let { params ->
-      preRenegotiationTrackParams = null
-      player.trackSelectionParameters = params
-    }
+    val resetParamsBase = preRenegotiationTrackParams ?: player.trackSelectionParameters
+    preRenegotiationTrackParams = null
+    player.trackSelectionParameters = resetParamsBase
+      .buildUpon()
+      .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+      .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+      .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+      .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+      .build()
     player.stop()
     player.clearMediaItems()
     offHeapSessionManager.releaseAll()

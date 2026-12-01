@@ -628,7 +628,6 @@ class MediaPlaybackService :
     lastThumbnailSource = source?.let(::WeakReference)
     thumbnail = ownedCopy
     if (lastPaletteThumbnail === previous) lastPaletteThumbnail = null
-    previous?.takeIf { it !== ownedCopy && !it.isRecycled }?.recycle()
     return previous !== ownedCopy
   }
 
@@ -1266,15 +1265,10 @@ class MediaPlaybackService :
         targetUri?.let { putExtra("uri", it) }
         putExtra("title", targetTitle)
         putExtra("media_identifier", targetIdentifier)
-        putExtra(
-          "position",
-          (currentPositionSeconds
-            .takeIf { it.isFinite() && it > 0.0 }
-            ?.toLong()
-            ?: 0L)
-            .coerceIn(0L, Int.MAX_VALUE.toLong())
-            .toInt(),
-        )
+        val positionMs =
+          (currentPositionSeconds.takeIf { it.isFinite() && it > 0.0 }?.times(1000.0)?.toLong() ?: 0L)
+            .coerceAtLeast(0L)
+        putExtra("position", positionMs)
         putExtra("launch_source", "notification")
         putExtra("internal_launch", true)
         putExtra("is_audio", isAudio)
@@ -1742,7 +1736,13 @@ class MediaPlaybackService :
       // via setMediaInfo(). See issue 2.4 in the leak audit.
       // We null the companion field (not the local instance field) so
       // the next setMediaInfo call starts from a clean state.
-      if (PlaybackSession.queue.value.currentItem == null) replaceOwnedThumbnail(null)
+      if (PlaybackSession.queue.value.currentItem == null) {
+        serviceScope.launch(Dispatchers.Main.immediate) {
+          if (PlaybackSession.queue.value.currentItem == null) {
+            replaceOwnedThumbnail(null)
+          }
+        }
+      }
     }
   }
 
@@ -1811,11 +1811,16 @@ class MediaPlaybackService :
     runCatching {
       val oldState = playbackStateRepository.getVideoDataByTitle(identifier)
       val snapshot =
-        if (capturedSnapshot.externalSubtitles.isBlank() && !oldState?.externalSubtitles.isNullOrBlank()) {
-          capturedSnapshot.copy(externalSubtitles = oldState.externalSubtitles.orEmpty())
-        } else {
-          capturedSnapshot
-        }
+        capturedSnapshot.copy(
+          videoAspect = oldState?.videoAspect?.takeIf { it.isNotBlank() } ?: capturedSnapshot.videoAspect,
+          customAspectRatio = oldState?.customAspectRatio ?: capturedSnapshot.customAspectRatio,
+          externalSubtitles =
+            if (capturedSnapshot.externalSubtitles.isBlank() && !oldState?.externalSubtitles.isNullOrBlank()) {
+              oldState.externalSubtitles.orEmpty()
+            } else {
+              capturedSnapshot.externalSubtitles
+            },
+        )
       val playbackState =
         PlaybackStatePersistence.buildEntity(
           oldState = oldState,
@@ -1929,10 +1934,18 @@ class MediaPlaybackService :
   }
 
   override fun onDestroy() {
+    val shouldStopDetached =
+      !mpvAccessReleased &&
+        !activityForeground &&
+        !handingBackToActivity &&
+        !PlaybackSession.state.value.surfaceAttached
     try {
       Log.d(TAG, "Service destroyed")
 
       releaseMpvAccessBeforeShutdown()
+      if (shouldStopDetached) {
+        runCatching { PlaybackSession.stop(clearQueue = false) }
+      }
       foregroundReady = false
       abandonAudioOwnership()
       if (noisyReceiverRegistered) {
@@ -1966,13 +1979,7 @@ class MediaPlaybackService :
         Log.e(TAG, "Error releasing media session", e)
       }
 
-      thumbnail?.let {
-        if (!it.isRecycled) it.recycle()
-      }
       thumbnail = null
-      lastPaletteThumbnail?.let {
-        if (!it.isRecycled) it.recycle()
-      }
       lastPaletteThumbnail = null
 
       Log.d(TAG, "Service cleanup completed")

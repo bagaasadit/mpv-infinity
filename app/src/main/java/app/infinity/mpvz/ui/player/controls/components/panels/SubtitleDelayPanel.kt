@@ -47,6 +47,7 @@ import app.infinity.mpvz.ui.theme.spacing
 import app.infinity.mpvz.ui.utils.currentMpvConfigOverrideOptions
 import kotlinx.coroutines.delay
 import org.koin.compose.koinInject
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
@@ -79,7 +80,9 @@ fun SubtitleDelayPanel(
       speed = speedFloat,
       onSpeedChange = { PlaybackSession.setPropertyDouble("sub-speed", it.toDouble()) },
       onApply = {
-        if (delayEnabled) preferences.defaultSubDelay.set((delayFloat * 1000).roundToInt())
+        if (delayEnabled && delayFloat.isFinite()) {
+          preferences.defaultSubDelay.set((delayFloat * 1000).roundToInt())
+        }
         val currentSpeed = speed ?: 1.0
         if (speedEnabled && currentSpeed in 0.1..10.0) preferences.defaultSubSpeed.set(currentSpeed.toFloat())
       },
@@ -123,7 +126,7 @@ private fun SubtitleDelayCardContent(
         min = 0.1f,
         increaseIcon = Icons.RoundedFilled.Add,
         decreaseIcon = Icons.RoundedFilled.Remove,
-        valueFormatter = { "%.2f".format(it) },
+        valueFormatter = { String.format(Locale.US, "%.2f", it) },
         enabled = speedEnabled,
       )
     },
@@ -162,7 +165,7 @@ fun DelayCardContent( // Renamed from DelayCard and removed the Card wrapper
       },
       increaseIcon = Icons.RoundedFilled.Add,
       decreaseIcon = Icons.RoundedFilled.Remove,
-      valueFormatter = { "%.1f".format(it) },
+      valueFormatter = { String.format(Locale.US, "%.1f", it) },
       enabled = delayControlEnabled,
     )
     Column(
@@ -174,12 +177,17 @@ fun DelayCardContent( // Renamed from DelayCard and removed the Card wrapper
       horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.smaller),
     ) {
       var timerStart by remember { mutableStateOf<Long?>(null) }
+      var hasStartedTimer by remember { mutableStateOf(false) }
       var finalDelay by remember { mutableStateOf(delay) }
       LaunchedEffect(isDirectionPositive) {
         if (isDirectionPositive == null) {
-          onDelayChange(finalDelay)
+          if (hasStartedTimer) {
+            hasStartedTimer = false
+            onDelayChange(finalDelay)
+          }
           return@LaunchedEffect
         }
+        hasStartedTimer = true
         finalDelay = delay
         val startTime = System.currentTimeMillis()
         timerStart = startTime

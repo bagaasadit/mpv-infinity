@@ -12,6 +12,7 @@ package app.infinity.mpvz.utils.media
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import app.infinity.mpvz.network.SharedHttpClient
 import app.infinity.mpvz.network.awaitResponse
 import app.infinity.mpvz.ui.player.resolveLocalPath
 import java.io.BufferedReader
@@ -86,16 +87,18 @@ object M3UParser {
   private const val KODI_LICENSE_KEY = "inputstream.adaptive.license_key"
   private const val HLS_ERROR = "HLS media manifest must be played directly"
   private const val BOM = '\uFEFF'
+  private const val MAX_LINE_CHARS = 16_384
+  private val remotePlaylistAllowedSchemes =
+    setOf("http", "https", "rtmp", "rtmps", "rtsp", "rtsps", "mms", "mmsh")
 
   private val defaultLimits = M3ULimits()
   private val extinfAttributeRegex =
     Regex("""([A-Za-z0-9_.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s]+))""")
   private val defaultHttpClient by lazy {
-    OkHttpClient
-      .Builder()
-      .connectTimeout(TIMEOUT_MS, TimeUnit.MILLISECONDS)
-      .readTimeout(TIMEOUT_MS, TimeUnit.MILLISECONDS)
-      .build()
+    SharedHttpClient.derive {
+      connectTimeout(TIMEOUT_MS, TimeUnit.MILLISECONDS)
+      readTimeout(TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    }
   }
 
   /** Loads an HTTP(S) playlist without retaining credentials from URL user-info. */
@@ -273,7 +276,7 @@ object M3UParser {
 
     while (true) {
       checkCancellation()
-      val rawLine = reader.readLine() ?: break
+      val rawLine = readLineBounded(reader, MAX_LINE_CHARS) ?: break
       lineCount++
       if (lineCount > limits.maxLines) throw M3ULimitException("Playlist exceeds ${limits.maxLines} lines")
 
@@ -392,15 +395,25 @@ object M3UParser {
     val optionSuffix = if (optionStart >= 0) entry.substring(optionStart) else ""
     if (resource.isEmpty()) return ""
     val parsedEntry = parseUriLeniently(resource)
+    val parsedSource = sourceUrl?.let(::parseUriLeniently)
+    val sourceIsHttp =
+      parsedSource?.scheme?.let { it.equals("http", true) || it.equals("https", true) } == true
 
     if (parsedEntry?.isAbsolute == true) {
+      if (sourceIsHttp) {
+        val scheme = parsedEntry.scheme?.lowercase()
+        if (scheme !in remotePlaylistAllowedSchemes) return ""
+        return stripUriUserInfo(resource) + optionSuffix
+      }
       return normalizeLocalMediaReference(stripUriUserInfo(resource) + optionSuffix)
     }
-    if (File(resource).isAbsolute) return normalizeLocalMediaReference(resource + optionSuffix)
+    if (File(resource).isAbsolute) {
+      if (sourceIsHttp) return ""
+      return normalizeLocalMediaReference(resource + optionSuffix)
+    }
     val source = sourceUrl ?: return stripUriUserInfo(resource) + optionSuffix
-    val parsedSource = parseUriLeniently(source)
 
-    if (parsedSource?.scheme.equals("http", true) || parsedSource?.scheme.equals("https", true)) {
+    if (sourceIsHttp) {
       val resolved =
         stripUserInfo(parsedSource!!)
           .toString()
@@ -502,6 +515,34 @@ object M3UParser {
     runCatching { URLDecoder.decode(value, StandardCharsets.UTF_8.name()) }.getOrDefault(value)
 
   private fun normalizeLine(line: String): String = line.trim().removePrefix(BOM.toString()).trimStart()
+
+  private fun readLineBounded(
+    reader: BufferedReader,
+    maxChars: Int = MAX_LINE_CHARS,
+  ): String? {
+    val sb = StringBuilder()
+    while (true) {
+      val ch = reader.read()
+      if (ch == -1) {
+        return if (sb.isEmpty()) null else sb.toString()
+      }
+      val c = ch.toChar()
+      if (c == '\r') {
+        reader.mark(1)
+        if (reader.read() != '\n'.code) {
+          reader.reset()
+        }
+        return sb.toString()
+      }
+      if (c == '\n') {
+        return sb.toString()
+      }
+      if (sb.length >= maxChars) {
+        throw M3ULimitException("Playlist line exceeds $maxChars characters")
+      }
+      sb.append(c)
+    }
+  }
 
   private fun firstUnquotedComma(value: String): Int {
     var quote: Char? = null

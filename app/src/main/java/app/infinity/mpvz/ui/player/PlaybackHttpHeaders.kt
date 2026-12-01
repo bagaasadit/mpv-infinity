@@ -47,7 +47,7 @@ internal object PlaybackHttpHeaders {
   fun toMpvHeaderFields(headers: Map<String, String>): String =
     headers.entries
       .filterNot { it.key.equals("User-Agent", ignoreCase = true) }
-      .joinToString(",") { (name, value) -> "$name: ${escapeMpvListValue(value)}" }
+      .joinToString(",") { (name, value) -> formatMpvListEntry("$name: $value") }
 
   private fun put(
     target: MutableMap<String, String>,
@@ -56,13 +56,26 @@ internal object PlaybackHttpHeaders {
   ) {
     val name = rawName.trim()
     val value = rawValue.trim()
-    if (!headerNamePattern.matches(name) || value.any { it == '\r' || it == '\n' || it == '\u0000' }) return
+    if (!headerNamePattern.matches(name) ||
+      value.any { it != '\t' && (it.code < 0x20 || it.code > 0x7e) }
+    ) {
+      return
+    }
     target.keys.firstOrNull { it.equals(name, ignoreCase = true) }?.let { existing -> target.remove(existing) }
     target[name] = value
   }
 
-  private fun escapeMpvListValue(value: String): String =
-    value
-      .replace("\\", "\\\\")
-      .replace(",", "\\,")
+  private fun formatMpvListEntry(entry: String): String {
+    val needsLengthFraming =
+      entry.contains(',') ||
+        entry.startsWith('%') ||
+        entry.firstOrNull()?.isWhitespace() == true ||
+        entry.lastOrNull()?.isWhitespace() == true
+    return if (needsLengthFraming) {
+      val byteLen = entry.toByteArray(Charsets.UTF_8).size
+      "%$byteLen%$entry"
+    } else {
+      entry
+    }
+  }
 }

@@ -14,6 +14,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.Surface
 import app.infinity.mpvz.preferences.MpvConfigOverridePolicy
@@ -689,6 +690,14 @@ object PlaybackSession : MPVLib.EventObserver {
     commit: ((() -> Long) -> Long)? = null,
   ): Long {
     val resolvedUri = resolvePlayableUri(item)
+    val freshlyDetachedFd = resolvedUri.startsWith("fd://") && resolvedUri != item.playableUri
+    val closeDetachedFdIfUnused = {
+      if (freshlyDetachedFd) {
+        resolvedUri.removePrefix("fd://").toIntOrNull()?.let { fd ->
+          runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+        }
+      }
+    }
     val performCommit = {
       nativeLock.withLock {
         load(
@@ -701,7 +710,16 @@ object PlaybackSession : MPVLib.EventObserver {
         )
       }
     }
-    return commit?.invoke(performCommit) ?: performCommit()
+    return try {
+      val result = commit?.invoke(performCommit) ?: performCommit()
+      if (result < 0L) {
+        closeDetachedFdIfUnused()
+      }
+      result
+    } catch (t: Throwable) {
+      closeDetachedFdIfUnused()
+      throw t
+    }
   }
 
   private fun load(
