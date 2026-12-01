@@ -538,7 +538,7 @@ class MpvInfinitySubtitleHubRepository(
   private fun resolveMySubsDownloadUrl(downloadPageUrl: String): String {
     val html = fetchText(downloadPageUrl, "text/html", allowNonOk = true)
     val raw =
-      Regex("""REAL_URL\s*=\s*['"]((?:\\.|[^'"])*)['"]""")
+      Regex("""REAL_URL\s*=\s*['"]((?:\\.|[^'"\\])*)['"]""")
         .find(html)
         ?.groupValues
         ?.getOrNull(1)
@@ -568,7 +568,7 @@ class MpvInfinitySubtitleHubRepository(
 
   private fun parseDocumentLocationConcat(html: String): String? {
     val vars =
-      Regex("""var\s+([A-Za-z_$][\w$]*)\s*=\s*(['"])((?:\\.|(?!\2).)*)\2""")
+      Regex("""var\s+([A-Za-z_$][\w$]*)\s*=\s*(['"])((?:\\.|(?!\2)[^\\])*)\2""")
         .findAll(html)
         .associate { it.groupValues[1] to it.groupValues[3].decodeJsString() }
     val expr =
@@ -582,7 +582,7 @@ class MpvInfinitySubtitleHubRepository(
     expr.split("+").forEach { partRaw ->
       val part = partRaw.trim()
       if (part.isBlank()) return@forEach
-      val quoted = Regex("""^(['"])((?:\\.|.)*)\1$""").find(part)
+      val quoted = Regex("""^(['"])((?:\\.|(?!\1)[^\\])*)\1$""").find(part)
       when {
         quoted != null -> out.append(quoted.groupValues[2].decodeJsString())
         vars.containsKey(part) -> out.append(vars.getValue(part))

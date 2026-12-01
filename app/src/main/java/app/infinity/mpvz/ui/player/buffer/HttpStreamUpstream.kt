@@ -144,62 +144,83 @@ class OkHttpStreamOpener(
       throw IOException("Unexpected error opening stream: $url", t)
     }
 
-    val code = response.code
-    val msg = response.message
-    val resolvedUrl = response.request.url.toString()
-    val headerMap = response.headers.toMultimap()
+    val code: Int
+    val msg: String
+    val resolvedUrl: String
+    val headerMap: Map<String, List<String>>
+    val parsed: ParsedRangeMetadata
+    val bodyLen: Long
+    val effectiveContentLength: Long
+    val effectiveTotalLength: Long
+    val supportsRange: Boolean
+    val byteStream: InputStream
+    try {
+      code = response.code
+      msg = response.message
+      resolvedUrl = response.request.url.toString()
+      headerMap = response.headers.toMultimap()
 
-    if (!response.isSuccessful) {
-      response.close()
-      throw HttpOpenException(
+      if (!response.isSuccessful) {
+        response.close()
+        throw HttpOpenException(
+          responseCode = code,
+          responseMessage = msg,
+          headers = headerMap,
+          url = resolvedUrl,
+          message = "HTTP $code $msg for $resolvedUrl",
+        )
+      }
+
+      if (startOffset > 0L && code != 206) {
+        response.close()
+        throw HttpOpenException(
+          responseCode = code,
+          responseMessage = msg,
+          headers = headerMap,
+          url = resolvedUrl,
+          message = "Server returned HTTP $code instead of 206 Partial Content for offset $startOffset",
+        )
+      }
+
+      val body = response.body
+      val contentRange = response.header("Content-Range")
+      val contentLengthHeader = response.header("Content-Length")
+      val acceptRanges = response.header("Accept-Ranges")?.trim()?.lowercase(Locale.US)
+      parsed = HttpHeaderParser.parseRangeMetadata(
         responseCode = code,
-        responseMessage = msg,
-        headers = headerMap,
-        url = resolvedUrl,
-        message = "HTTP $code $msg for $resolvedUrl",
+        requestedOffset = startOffset,
+        contentRangeHeader = contentRange,
+        contentLengthHeader = contentLengthHeader,
       )
+      bodyLen = body.contentLength()
+      effectiveContentLength = if (parsed.contentLength >= 0L) {
+        parsed.contentLength
+      } else if (bodyLen >= 0L) {
+        bodyLen
+      } else {
+        C.LENGTH_UNSET.toLong()
+      }
+      effectiveTotalLength = if (parsed.totalResourceLength >= 0L) {
+        parsed.totalResourceLength
+      } else if (code == 200 && effectiveContentLength >= 0L) {
+        effectiveContentLength
+      } else {
+        C.LENGTH_UNSET.toLong()
+      }
+      supportsRange = code == 206 ||
+        !contentRange.isNullOrBlank() ||
+        (acceptRanges != null && acceptRanges != "none") ||
+        (effectiveTotalLength > 0L && acceptRanges != "none")
+      byteStream = body.byteStream()
+    } catch (t: Throwable) {
+      runCatching { response.close() }
+      throw t
     }
-
-    if (startOffset > 0L && code == 200) {
-      response.close()
-      throw IOException("Server returned HTTP 200 instead of 206 Partial Content for offset $startOffset")
-    }
-
-    val body = response.body
-
-    val contentRange = response.header("Content-Range")
-    val contentLengthHeader = response.header("Content-Length")
-    val acceptRanges = response.header("Accept-Ranges")?.trim()?.lowercase(Locale.US)
-    val parsed = HttpHeaderParser.parseRangeMetadata(
-      responseCode = code,
-      requestedOffset = startOffset,
-      contentRangeHeader = contentRange,
-      contentLengthHeader = contentLengthHeader,
-    )
-    val bodyLen = body.contentLength()
-    val effectiveContentLength = if (parsed.contentLength >= 0L) {
-      parsed.contentLength
-    } else if (bodyLen >= 0L) {
-      bodyLen
-    } else {
-      C.LENGTH_UNSET.toLong()
-    }
-    val effectiveTotalLength = if (parsed.totalResourceLength >= 0L) {
-      parsed.totalResourceLength
-    } else if (code == 200 && effectiveContentLength >= 0L) {
-      effectiveContentLength
-    } else {
-      C.LENGTH_UNSET.toLong()
-    }
-    val supportsRange = code == 206 ||
-      !contentRange.isNullOrBlank() ||
-      (acceptRanges != null && acceptRanges != "none") ||
-      (effectiveTotalLength > 0L && acceptRanges != "none")
 
     return OkHttpStreamConnection(
       call = call,
       response = response,
-      stream = body.byteStream(),
+      stream = byteStream,
       responseCode = code,
       responseMessage = msg,
       resolvedUrl = resolvedUrl,
@@ -236,7 +257,6 @@ class OkHttpStreamOpener(
     override fun abort() {
       aborted = true
       runCatching { call.cancel() }
-      runCatching { response.close() }
     }
 
     override fun close() {

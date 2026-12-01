@@ -36,6 +36,7 @@ class ReadAheadHttpDataSource(
   private val sessionManager: OffHeapStreamSessionManager,
   private val opener: HttpStreamOpener,
   private val defaultPropertiesSnapshot: () -> Map<String, String>,
+  private val primaryOriginSnapshot: () -> String? = { null },
   private val onSourceLengthResolved: ((Uri, Long) -> Unit)? = null,
 ) : BaseDataSource(/* isNetwork = */ true) {
 
@@ -74,26 +75,32 @@ class ReadAheadHttpDataSource(
 
     val urlString = dataSpec.uri.toString()
     if (shouldBypass(dataSpec, urlString)) {
-      transferInitializing(dataSpec)
+      val delegateSpec =
+        if (mergedRequestHeaders.isEmpty() || mergedRequestHeaders == dataSpec.httpRequestHeaders) {
+          dataSpec
+        } else {
+          dataSpec.buildUpon().setHttpRequestHeaders(mergedRequestHeaders).build()
+        }
+      transferInitializing(delegateSpec)
       val delegate = upstreamFactory.createDataSource()
       activeDelegate = delegate
-      val length = delegate.open(dataSpec)
+      val length = delegate.open(delegateSpec)
       mode = Mode.BYPASS
       opened = true
       bytesRemainingToReturn = length
       val resolvedTotal =
         when {
-          dataSpec.position == 0L && length > 0L -> length
-          delegate is HttpDataSource -> extractTotalLengthFromHeaders(delegate.responseHeaders, dataSpec.position, length)
+          delegateSpec.position == 0L && length > 0L -> length
+          delegate is HttpDataSource -> extractTotalLengthFromHeaders(delegate.responseHeaders, delegateSpec.position, length)
           else -> -1L
         }
       if (resolvedTotal > 0L) {
-        val lowerPath = dataSpec.uri.path?.lowercase(Locale.US).orEmpty()
+        val lowerPath = delegateSpec.uri.path?.lowercase(Locale.US).orEmpty()
         if (!lowerPath.endsWith(".m3u8") && !lowerPath.endsWith(".mpd")) {
-          onSourceLengthResolved?.invoke(dataSpec.uri, resolvedTotal)
+          onSourceLengthResolved?.invoke(delegateSpec.uri, resolvedTotal)
         }
       }
-      transferStarted(dataSpec)
+      transferStarted(delegateSpec)
       return length
     }
 
@@ -142,7 +149,15 @@ class ReadAheadHttpDataSource(
 
     // 3. Initial probe/prepare phase: open directly without allocating off-heap slabs or threads yet.
     val conn = try {
-      opener.open(urlString, mergedRequestHeaders, dataSpec.position)
+      opener.open(urlString, mergedRequestHeaders, dataSpec.position).also { openedConn ->
+        if (dataSpec.position > 0L && openedConn.rangeStart != dataSpec.position) {
+          openedConn.abort()
+          openedConn.close()
+          throw IOException(
+            "Server returned unexpected range start ${openedConn.rangeStart} for requested offset ${dataSpec.position}",
+          )
+        }
+      }
     } catch (t: Throwable) {
       throw mapOpenError(t, dataSpec)
     }
@@ -367,7 +382,21 @@ class ReadAheadHttpDataSource(
   }
 
   private fun buildMergedHeaders(dataSpec: DataSpec): Map<String, String> {
-    val defaults = defaultPropertiesSnapshot()
+    val rawDefaults = defaultPropertiesSnapshot()
+    val origin = primaryOriginSnapshot()
+    val targetUrl = dataSpec.uri.toString()
+    val sameOrigin =
+      if (origin != null) {
+        OffHeapStreamSession.isSameHttpOrigin(origin, targetUrl)
+      } else {
+        true
+      }
+    val defaults =
+      if (sameOrigin) {
+        rawDefaults
+      } else {
+        rawDefaults.filterKeys { !OffHeapStreamSession.isSensitiveAuthHeader(it) }
+      }
     val extra = dataSpec.httpRequestHeaders
     if (defaults.isEmpty() && extra.isEmpty()) return emptyMap()
     val merged = LinkedHashMap<String, String>(defaults.size + extra.size)
@@ -497,10 +526,18 @@ class ReadAheadHttpDataSourceFactory(
   @Volatile
   private var defaultProperties: Map<String, String> = emptyMap()
 
-  fun setDefaultRequestProperties(properties: Map<String, String>) {
+  @Volatile
+  private var primaryOriginUrl: String? = null
+
+  fun setDefaultRequestProperties(
+    properties: Map<String, String>,
+    primaryUri: Uri? = null,
+  ) {
     defaultProperties = if (properties.isEmpty()) emptyMap() else LinkedHashMap(properties)
+    primaryOriginUrl = primaryUri?.toString()?.takeIf { it.isNotBlank() }
     if (upstreamFactory is HttpDataSource.Factory) {
-      upstreamFactory.setDefaultRequestProperties(properties)
+      val nonSensitiveDefaults = properties.filterKeys { !OffHeapStreamSession.isSensitiveAuthHeader(it) }
+      upstreamFactory.setDefaultRequestProperties(nonSensitiveDefaults)
     }
   }
 
@@ -510,6 +547,7 @@ class ReadAheadHttpDataSourceFactory(
       sessionManager = sessionManager,
       opener = opener,
       defaultPropertiesSnapshot = { defaultProperties },
+      primaryOriginSnapshot = { primaryOriginUrl },
       onSourceLengthResolved = onSourceLengthResolved,
     )
   }

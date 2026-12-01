@@ -63,11 +63,7 @@ jobs:
           TARGET_ABI="${{ inputs.target_abi || 'arm64-v8a' }}"
           ABI_ARGS=""
           if [[ "$TARGET_ABI" != "all" ]]; then ABI_ARGS="-PtargetAbi=$TARGET_ABI"; fi
-          ./gradlew testStandardDebugUnitTest $ABI_ARGS --stacktrace --no-daemon --max-workers=2 2>&1 | tee /tmp/gradle_test.log || {
-            tail -n 40 /tmp/gradle_test.log | while IFS= read -r line; do
-              echo "::warning::$line"
-            done
-          }
+          ./gradlew testStandardDebugUnitTest $ABI_ARGS --stacktrace --no-daemon --max-workers=2
       - name: Build APK
         run: |
           set -o pipefail

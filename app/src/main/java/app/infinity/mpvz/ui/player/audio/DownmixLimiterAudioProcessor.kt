@@ -55,18 +55,18 @@ class DownmixLimiterAudioProcessor : BaseAudioProcessor() {
   }
 
   // Configuration Switches (Default OFF per audiophile & stability requirements)
-  var enableLfeMixing: Boolean = false
-  var enableBinauralCrossfeed: Boolean = false
-  var enableStereoCrossfeed: Boolean = false
+  @Volatile var enableLfeMixing: Boolean = false
+  @Volatile var enableBinauralCrossfeed: Boolean = false
+  @Volatile var enableStereoCrossfeed: Boolean = false
 
   /**
    * When true, disables downmixing completely and passes through the audio untouched (NOT_SET).
    * Activated for phone speaker to strictly enforce Zero Downmixing.
    */
-  var bypassDownmix: Boolean = false
+  @Volatile var bypassDownmix: Boolean = false
 
   @Volatile var dialogueBoostGain: Float = 1.0f
-  var outputFloatingPoint: Boolean = false
+  @Volatile var outputFloatingPoint: Boolean = false
 
   private var currentGain = 1.0f
   private var attackCoeff = 0.9917f
@@ -212,7 +212,8 @@ class DownmixLimiterAudioProcessor : BaseAudioProcessor() {
       when (encoding) {
         C.ENCODING_PCM_FLOAT -> {
           for (c in 0 until channelCount) {
-            channelSamples[c] = inputBuffer.getFloat()
+            val sample = inputBuffer.getFloat()
+            channelSamples[c] = if (sample.isFinite()) sample else 0f
           }
         }
         C.ENCODING_PCM_16BIT -> {
@@ -337,21 +338,27 @@ class DownmixLimiterAudioProcessor : BaseAudioProcessor() {
       leftSum *= headroomScale
       rightSum *= headroomScale
 
+      if (!leftSum.isFinite()) leftSum = 0f
+      if (!rightSum.isFinite()) rightSum = 0f
+
       // 3. Bauer Stereophonic-to-Binaural (BS2B) Crossfeed for IEM / Headphone Soundstage
       if (enableBinauralCrossfeed && (channelCount > 2 || enableStereoCrossfeed)) {
+        if (!crossfeedHistL.isFinite()) crossfeedHistL = 0f
+        if (!crossfeedHistR.isFinite()) crossfeedHistR = 0f
+
         crossfeedHistL += bs2bAlpha * (leftSum - crossfeedHistL)
         crossfeedHistR += bs2bAlpha * (rightSum - crossfeedHistR)
 
         val binauralL = 0.85f * leftSum + BS2B_FEED_GAIN * crossfeedHistR
         val binauralR = 0.85f * rightSum + BS2B_FEED_GAIN * crossfeedHistL
 
-        leftSum = binauralL
-        rightSum = binauralR
+        leftSum = if (binauralL.isFinite()) binauralL else 0f
+        rightSum = if (binauralR.isFinite()) binauralR else 0f
       }
 
       // 4. Smooth Lookahead Peak Limiter with Soft Knee (Transparent, zero overshoot)
-      if (leftSum.isNaN() || leftSum.isInfinite()) leftSum = 0f
-      if (rightSum.isNaN() || rightSum.isInfinite()) rightSum = 0f
+      if (!leftSum.isFinite()) leftSum = 0f
+      if (!rightSum.isFinite()) rightSum = 0f
 
       val targetCeiling = if (isOutputFloat) TARGET_CEILING_FLOAT else TARGET_CEILING_PCM16
       val kneeStart = targetCeiling * 0.7071f

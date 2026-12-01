@@ -1019,7 +1019,8 @@ object SubtitlesPreferencesScreen : Screen {
                       values = aiOptions,
                       selectedValues = setOf(wyzieAiSubtitles),
                       onValuesChange = {
-                        if (it.isNotEmpty()) preferences.wyzieAiSubtitles.set(it.first())
+                        val next = it.firstOrNull { value -> value != wyzieAiSubtitles } ?: it.firstOrNull()
+                        if (next != null) preferences.wyzieAiSubtitles.set(next)
                       },
                       hasAllOption = false,
                     )

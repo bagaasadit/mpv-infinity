@@ -1,9 +1,6 @@
 name: Make Release
 
 on:
-  push:
-    tags:
-      - 'v1.0.8'
   workflow_dispatch:
     inputs:
       version_tag:
@@ -61,9 +58,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew assembleStandardRelease --stacktrace --no-daemon --max-workers=2
-          ./gradlew assembleFongmiRelease --stacktrace --no-daemon --max-workers=2
-          ./gradlew assembleNoVulkanRelease --stacktrace --no-daemon --max-workers=2
+          ./gradlew assembleStandardRelease -PtargetAbi=arm64-v8a,armeabi-v7a,x86,x86_64 --stacktrace --no-daemon --max-workers=2
+          ./gradlew assembleFongmiRelease -PtargetAbi=arm64-v8a,armeabi-v7a,x86,x86_64 --stacktrace --no-daemon --max-workers=2
+          ./gradlew assembleNoVulkanRelease -PtargetAbi=arm64-v8a,armeabi-v7a,x86,x86_64 --stacktrace --no-daemon --max-workers=2
 
       - name: Sign and verify all APKs
         shell: bash
@@ -74,7 +71,7 @@ jobs:
           SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          apksigner="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          apksigner="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1)"
           test -x "$apksigner"
           if [[ -z "${SIGNING_KEYSTORE}" || -z "${SIGNING_KEY_ALIAS}" || -z "${SIGNING_STORE_PASSWORD}" || -z "${SIGNING_KEY_PASSWORD}" ]]; then
             echo "Stable releases require all signing secrets."

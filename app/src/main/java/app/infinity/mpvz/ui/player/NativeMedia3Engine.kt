@@ -83,6 +83,8 @@ import app.infinity.mpvz.preferences.PlayerPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
@@ -157,9 +159,11 @@ class NativeMedia3Engine(
   private val audioPreferences: AudioPreferences by inject()
   private val playerPreferences: PlayerPreferences by inject()
   private val okHttpClient: OkHttpClient by inject()
-  private val engineScope = CoroutineScope(Dispatchers.Main.immediate)
+  private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private val loopHandler = Handler(Looper.getMainLooper())
   private var dialogueBoostJob: Job? = null
+  private var pendingAudioRouteRestoreRunnable: Runnable? = null
+  private var preRenegotiationTrackParams: TrackSelectionParameters? = null
   private val appContext = context.applicationContext
   private val logTag = "mpvZero-Media3"
   private val httpDataSourceFactory = DefaultHttpDataSource.Factory()
@@ -226,28 +230,32 @@ class NativeMedia3Engine(
       enableLfeMixing = !isSpeaker
     }
 
-    val routeActuallyChanged = previousRoute != null && previousRoute != newOutput
-    if (routeActuallyChanged) {
+    val prevIsSpeaker = previousRoute == AudioOutputType.Speaker
+    val routeModeChanged = previousRoute != null && prevIsSpeaker != isSpeaker
+    if (routeModeChanged) {
       runCatching {
         if (player.playbackState != Player.STATE_IDLE) {
-          Log.i(logTag, "Route changed ($previousRoute -> $newOutput): Re-negotiating AudioTrack format")
-          val originalParams = player.trackSelectionParameters
+          Log.i(logTag, "Route mode changed ($previousRoute -> $newOutput): Re-negotiating AudioTrack format")
+          pendingAudioRouteRestoreRunnable?.let { loopHandler.removeCallbacks(it) }
+          val baselineParams = preRenegotiationTrackParams ?: player.trackSelectionParameters
+          preRenegotiationTrackParams = baselineParams
           // Temporarily disable audio track renderer so MediaCodecAudioRenderer resets AudioSink & releases old AudioTrack
-          player.trackSelectionParameters = originalParams.buildUpon()
+          player.trackSelectionParameters = baselineParams.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
             .build()
 
-          loopHandler.postDelayed({
+          val restoreRunnable = Runnable {
+            pendingAudioRouteRestoreRunnable = null
+            val paramsToRestore = preRenegotiationTrackParams
+            preRenegotiationTrackParams = null
             runCatching {
-              if (player.playbackState != Player.STATE_IDLE) {
-                player.trackSelectionParameters = originalParams
-                val pos = player.currentPosition.coerceAtLeast(0L)
-                if (pos > 0L) {
-                  player.seekTo(pos)
-                }
+              if (paramsToRestore != null && player.playbackState != Player.STATE_IDLE) {
+                player.trackSelectionParameters = paramsToRestore
               }
             }
-          }, 80L)
+          }
+          pendingAudioRouteRestoreRunnable = restoreRunnable
+          loopHandler.postDelayed(restoreRunnable, 80L)
         }
       }.onFailure { e ->
         Log.e(logTag, "Failed to re-negotiate AudioTrack on route switch", e)
@@ -441,8 +449,10 @@ class NativeMedia3Engine(
   private val _hasRenderedFirstFrame = MutableStateFlow(false)
   val hasRenderedFirstFrame: StateFlow<Boolean> = _hasRenderedFirstFrame.asStateFlow()
   val currentPlayer: Player get() = player
+  val currentAudioSessionId: Int get() = player.audioSessionId
   var onEnded: (() -> Unit)? = null
   var onError: ((PlaybackException) -> Unit)? = null
+  var onAudioSessionIdChanged: ((Int) -> Unit)? = null
   private var endedUri: Uri? = null
   private var metadataChapters: List<NativeChapter> = emptyList()
   private var preparationStartedAtMs: Long = 0L
@@ -472,6 +482,15 @@ class NativeMedia3Engine(
     ) {
       audioDecoderName = decoderName
       publishSnapshot()
+    }
+
+    override fun onAudioSessionIdChanged(
+      eventTime: AnalyticsListener.EventTime,
+      audioSessionId: Int,
+    ) {
+      if (audioSessionId != C.AUDIO_SESSION_ID_UNSET && audioSessionId > 0) {
+        onAudioSessionIdChanged?.invoke(audioSessionId)
+      }
     }
   }
 
@@ -1295,8 +1314,18 @@ class NativeMedia3Engine(
       surface.scaleX = 1f
       surface.scaleY = 1f
     }
+    pendingAudioRouteRestoreRunnable?.let {
+      loopHandler.removeCallbacks(it)
+      pendingAudioRouteRestoreRunnable = null
+    }
+    preRenegotiationTrackParams?.let { params ->
+      preRenegotiationTrackParams = null
+      player.trackSelectionParameters = params
+    }
+    player.stop()
+    player.clearMediaItems()
     offHeapSessionManager.releaseAll()
-    readAheadHttpDataSourceFactory.setDefaultRequestProperties(headers)
+    readAheadHttpDataSourceFactory.setDefaultRequestProperties(headers, mediaUri)
     val mediaItem =
       MediaItem.Builder()
         .setUri(mediaUri)
@@ -1608,6 +1637,14 @@ class NativeMedia3Engine(
     clearLoop()
     loopHandler.removeCallbacks(timelineRunnable)
     loopHandler.removeCallbacks(seekRunnable)
+    pendingAudioRouteRestoreRunnable?.let {
+      loopHandler.removeCallbacks(it)
+      pendingAudioRouteRestoreRunnable = null
+    }
+    preRenegotiationTrackParams?.let { params ->
+      preRenegotiationTrackParams = null
+      runCatching { player.trackSelectionParameters = params }
+    }
     pendingSeekPositionMs = null
     pendingSeekDisplayPositionMs = null
     pendingInitialSeekPositionMs = null
@@ -1617,6 +1654,7 @@ class NativeMedia3Engine(
     if (currentDur > 0L) lastKnownDurationMs = currentDur
     player.stop()
     player.clearMediaItems()
+    readAheadHttpDataSourceFactory.setDefaultRequestProperties(emptyMap(), null)
     offHeapSessionManager.releaseAll()
     _subtitleCueText.value = ""
     selectedNativeSubtitleKey = null
@@ -1654,16 +1692,24 @@ class NativeMedia3Engine(
 
   fun release() {
     clearLoop()
+    aspectMapJob?.cancel()
+    aspectMapJob = null
     dialogueBoostJob?.cancel()
     dialogueBoostJob = null
+    pendingAudioRouteRestoreRunnable?.let {
+      loopHandler.removeCallbacks(it)
+      pendingAudioRouteRestoreRunnable = null
+    }
+    preRenegotiationTrackParams = null
     audioOutputRouter.removeObserver(routeObserver)
     registeredAudioProcessor.set(null)
-    loopHandler.removeCallbacks(timelineRunnable)
-    loopHandler.removeCallbacks(seekRunnable)
+    loopHandler.removeCallbacksAndMessages(null)
     pendingSeekPositionMs = null
+    player.removeAnalyticsListener(analyticsListener)
     player.removeListener(listener)
     attachedView?.player = null
     attachedView = null
+    engineScope.cancel()
     assHandler.release()
     player.release()
     offHeapSessionManager.releaseAll()
@@ -1933,10 +1979,10 @@ class NativeMedia3Engine(
 }
 
 /**
- * Subclasses DefaultLoadControl to make RAM buffer size and duration ceilings dynamic.
- * Queries [AdaptiveBufferManager.getMedia3BufferMb] live on every loading cycle.
+ * Subclasses DefaultLoadControl with deterministic hysteresis between [minBufferMs] (3s, scaled
+ * by playback speed) and [maxBufferMs] (20s), clamped by Dalvik allocator budget and JVM heap headroom.
  */
-private class DynamicLoadControl(
+internal class DynamicLoadControl(
   targetDalvikMb: Int,
   private val allocator: DefaultAllocator,
   startBufferMs: Int,
@@ -1953,45 +1999,69 @@ private class DynamicLoadControl(
   /* targetBufferBytes = */ targetDalvikMb * 1024 * 1024,
   /* prioritizeTimeOverSizeThresholds = */ false,
   /* prioritizeTimeOverSizeThresholdsForLocalPlayback = */ false,
-  /* backBufferDurationMs = */ 2_000,
+  /* backBufferDurationMs = */ if (targetDalvikMb <= 48) 0 else 2_000,
   /* retainBackBufferFromKeyframe = */ false,
 ) {
   private val bufferTargetBytes = targetDalvikMb.toLong() * 1024L * 1024L
+  private val backBufferDurationUsValue = if (targetDalvikMb <= 48) 0L else 2_000_000L
+  private var isLoading = false
 
   init {
     allocator.setTargetBufferSize(bufferTargetBytes.toInt())
   }
 
   override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
+    val runtime = Runtime.getRuntime()
+    val usedHeap = runtime.totalMemory() - runtime.freeMemory()
+    val freeHeap = (runtime.maxMemory() - usedHeap).coerceAtLeast(0L)
+    return evaluateShouldContinueLoading(
+      allocatedBytes = allocator.totalBytesAllocated.toLong(),
+      bufferedUs = parameters.bufferedDurationUs,
+      playbackSpeed = parameters.playbackSpeed,
+      freeHeapBytes = freeHeap,
+      maxHeapBytes = runtime.maxMemory(),
+    )
+  }
+
+  internal fun evaluateShouldContinueLoading(
+    allocatedBytes: Long,
+    bufferedUs: Long,
+    playbackSpeed: Float,
+    freeHeapBytes: Long,
+    maxHeapBytes: Long,
+  ): Boolean {
     // 1. Hard Dalvik sample-queue ceiling (32-64MB); heavy bytes sit off-heap in SharedMemory.
-    if (allocator.totalBytesAllocated.toLong() >= bufferTargetBytes) {
+    if (allocatedBytes >= bufferTargetBytes) {
+      isLoading = false
       return false
     }
 
     // 2. Minimum starvation guard checked BEFORE soft heap headroom so decoded sample queue
     // never drops to 0 and triggers StuckPlayerException / unintended MPV fallback.
-    val bufferedUs = parameters.bufferedDurationUs
-    if (bufferedUs < 3_000_000L) {
+    val speed = playbackSpeed.coerceAtLeast(1f)
+    val minBufferUs = (3_000_000.0 * speed).toLong().coerceAtMost(12_000_000L)
+    if (bufferedUs < minBufferUs) {
+      isLoading = true
       return true
     }
 
-    // 3. Soft Dalvik heap headroom guardian (>= 96MB reserved for UI, bitmaps, codecs & GC).
-    val runtime = Runtime.getRuntime()
-    val usedHeap = runtime.totalMemory() - runtime.freeMemory()
-    val freeHeap = (runtime.maxMemory() - usedHeap).coerceAtLeast(0L)
-    if (freeHeap < 96L * 1024L * 1024L) {
+    // 3. Soft Dalvik heap headroom guardian (>= min(96MB, maxHeap/4) reserved for UI/bitmaps/codecs).
+    val minHeadroomBytes = minOf(96L * 1024L * 1024L, maxHeapBytes / 4L)
+    if (freeHeapBytes < minHeadroomBytes) {
+      isLoading = false
       return false
     }
 
     // 4. Time ceiling guard (max 20s sample queue in Dalvik; off-heap ring buffers ahead up to stream budget).
     if (bufferedUs >= 20_000_000L) {
+      isLoading = false
       return false
     }
 
-    return super.shouldContinueLoading(parameters)
+    return isLoading
   }
 
   override fun getBackBufferDurationUs(playerId: PlayerId): Long {
-    return 2_000_000L
+    return backBufferDurationUsValue
   }
 }

@@ -21,6 +21,8 @@ import android.net.Uri
 import app.infinity.mpvz.domain.network.NetworkPlaybackUri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import `is`.xyz.mpv.MPVNode
 import android.provider.OpenableColumns
@@ -938,6 +940,21 @@ class PlayerViewModel : ViewModel(),
     }
   }
 
+  fun onNativeAudioSessionIdChanged(sessionId: Int) {
+    if (sessionId <= 0) return
+    audioEqualizerManager.initSession(sessionId)
+    if (isNativeEngineActive()) {
+      val state = equalizerState.value
+      audioEqualizerManager.updateState(
+        enabled = state.isEnabled,
+        bandGains = state.bandGains,
+        volumeBoostDb = state.volumeBoostDb,
+      )
+    } else {
+      audioEqualizerManager.disableIfInitialized()
+    }
+  }
+
   fun applyEqualizerMpvFilters(immediate: Boolean = false) {
     val state = equalizerState.value
 
@@ -950,11 +967,7 @@ class PlayerViewModel : ViewModel(),
       )
     } else {
       // 2. MPV Lib pipeline: Disable Hardware AudioFx to prevent Double EQ stacking (+12dB distortion)
-      audioEqualizerManager.updateState(
-        enabled = false,
-        bandGains = emptyList(),
-        volumeBoostDb = 0,
-      )
+      audioEqualizerManager.disableIfInitialized()
 
       // Changing MPV "af" filter property during playback causes MPV to recreate audio filter graph.
       // Debouncing while dragging prevents audio stutter/breaking.
@@ -2655,10 +2668,16 @@ class PlayerViewModel : ViewModel(),
     auto: Boolean,
   ) {
     val seekTarget = SkipMarkerResolver.seekTarget(segment, currentDurationSeconds())
-    if (host.isNativeEngineActive()) {
-      // Skip markers were previously always written to MPV's time-pos. When Native Media3 was
-      // active that changed an inactive renderer, so the chip appeared but playback did not move.
-      host.nativeSeekTo((seekTarget * 1000.0).toLong().coerceAtLeast(0L))
+    val currentHost = hostReference.get()
+    if (currentHost?.isNativeEngineActive() == true) {
+      val targetMs = (seekTarget * 1000.0).toLong().coerceAtLeast(0L)
+      if (Looper.myLooper() == Looper.getMainLooper()) {
+        currentHost.nativeSeekTo(targetMs)
+      } else {
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+          hostReference.get()?.takeIf { it.isNativeEngineActive() }?.nativeSeekTo(targetMs)
+        }
+      }
     } else {
       PlaybackSession.setPropertyDouble("time-pos", seekTarget)
     }
@@ -3091,28 +3110,45 @@ class PlayerViewModel : ViewModel(),
 
   fun removeSubtitle(id: Int) {
     viewModelScope.launch(Dispatchers.IO) {
-      // Find the subtitle track info before removing
-      val tracks = subtitleTracks.value
-      val trackToRemove = tracks.firstOrNull { it.id == id }
+      val nativeActive = nativeEngineActive.value
+      val trackToRemove =
+        if (nativeActive) {
+          nativeExternalSubtitleTracks.value.firstOrNull { it.id == id }
+            ?: subtitleTracks.value.firstOrNull { it.id == id }
+        } else {
+          subtitleTracks.value.firstOrNull { it.id == id }
+        }
 
-      // If it's external, physically delete the file if we can find its URI
+      // Only physically delete subtitles stored in our app's download folders; local user files are only unloaded.
       if (trackToRemove?.external == true && trackToRemove.externalFilename != null) {
         val mpvPath = trackToRemove.externalFilename
         val originalUriString = mpvPathToUriMap[mpvPath] ?: mpvPath
         val uri = Uri.parse(originalUriString)
 
-        val deleted = wyzieRepository.deleteSubtitleFile(uri)
-
-        if (deleted) {
-          _externalSubtitles.remove(originalUriString)
-          mpvPathToUriMap.remove(mpvPath)
-          withContext(Dispatchers.Main) {
-            showToast("Subtitle deleted")
+        val deleted =
+          if (wyzieRepository.isAppDownloadedSubtitle(uri)) {
+            wyzieRepository.deleteSubtitleFile(uri)
+          } else {
+            false
           }
+
+        _externalSubtitles.remove(originalUriString)
+        mpvPathToUriMap.remove(mpvPath)
+        withContext(Dispatchers.Main) {
+          showToast(if (deleted) "Subtitle deleted" else "Subtitle removed")
         }
       }
 
-      PlaybackSession.command("sub-remove", id.toString())
+      if (nativeActive) {
+        nativeExternalSubtitleTracks.value = nativeExternalSubtitleTracks.value.filterNot { it.id == id }
+        if (trackToRemove?.selected == true) {
+          withContext(Dispatchers.Main) {
+            host.nativeDisableSubtitles()
+          }
+        }
+      } else {
+        PlaybackSession.command("sub-remove", id.toString())
+      }
     }
   }
 
@@ -4279,9 +4315,12 @@ class PlayerViewModel : ViewModel(),
           for (i in 0 until 3) {
             if (!isActive) break
             val bitmap: Bitmap? =
-              suspendCancellableCoroutine { cont ->
-                host.captureCurrentVideoFrame { bmp ->
-                  if (cont.isActive) cont.resume(bmp) else bmp?.recycle()
+              withContext(Dispatchers.Main) {
+                val activeHost = hostReference.get() ?: return@withContext null
+                suspendCancellableCoroutine { cont ->
+                  activeHost.captureCurrentVideoFrame { bmp ->
+                    if (cont.isActive) cont.resume(bmp) else bmp?.recycle()
+                  }
                 }
               }
             if (bitmap != null) {
@@ -4910,9 +4949,10 @@ class PlayerViewModel : ViewModel(),
   }
 
   fun frameStepForward() {
+    if (isNativeEngineActive()) return
     viewModelScope.launch(Dispatchers.IO) {
       if (paused != true) {
-        pauseUnpause()
+        withContext(Dispatchers.Main.immediate) { pauseUnpause() }
         delay(50)
       }
       PlaybackSession.command("no-osd", "frame-step")
@@ -4927,9 +4967,10 @@ class PlayerViewModel : ViewModel(),
   }
 
   fun frameStepBackward() {
+    if (isNativeEngineActive()) return
     viewModelScope.launch(Dispatchers.IO) {
       if (paused != true) {
-        pauseUnpause()
+        withContext(Dispatchers.Main.immediate) { pauseUnpause() }
         delay(50)
       }
       PlaybackSession.command("no-osd", "frame-back-step")
@@ -6141,7 +6182,13 @@ class PlayerViewModel : ViewModel(),
   // ==================== Utility ====================
 
   fun showToast(message: String) {
-    Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+    } else {
+      Handler(Looper.getMainLooper()).post {
+        Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+      }
+    }
   }
 
   override fun onCleared() {

@@ -636,7 +636,11 @@ internal class MpvInfinitySubtitleHubApiSources(
     sourceName: String,
     providerHost: String,
   ) {
-    val host = url.toHttpUrlOrNull()?.host ?: throw IllegalStateException("Invalid $sourceName download URL")
+    val httpUrl = url.toHttpUrlOrNull() ?: throw IllegalStateException("Invalid $sourceName download URL")
+    if (!httpUrl.isHttps) {
+      throw IllegalStateException("Refusing to send the $sourceName API key over insecure HTTP")
+    }
+    val host = httpUrl.host
     if (host != providerHost && !host.endsWith(".$providerHost")) {
       throw IllegalStateException("Refusing to send the $sourceName API key to another host")
     }

@@ -398,4 +398,59 @@ class DownmixLimiterAudioProcessorTest {
     val ratio = lightSampleL.toFloat() / baseSampleL.toFloat()
     assertEquals("Ratio must be approximately 1.41", 1.41f, ratio, 0.05f)
   }
+
+  @Test
+  fun nonFiniteFloatSamplesDoNotPoisonBs2bCrossfeed() {
+    val floatProcessor = DownmixLimiterAudioProcessor().apply {
+      enableBinauralCrossfeed = true
+      outputFloatingPoint = true
+    }
+    val format51Float = AudioFormat(48000, 6, C.ENCODING_PCM_FLOAT)
+    val configured = floatProcessor.configure(format51Float)
+    assertEquals(2, configured.channelCount)
+    assertEquals(C.ENCODING_PCM_FLOAT, configured.encoding)
+
+    floatProcessor.flush()
+
+    // Push 150 frames (> 120-frame lookahead) containing non-finite IEEE-754 floats.
+    val badFrames = 150
+    val badBytes = ByteBuffer.allocate(badFrames * 6 * 4).order(ByteOrder.LITTLE_ENDIAN)
+    repeat(badFrames) {
+      badBytes.putFloat(Float.NaN)
+      badBytes.putFloat(Float.POSITIVE_INFINITY)
+      badBytes.putFloat(Float.NEGATIVE_INFINITY)
+      badBytes.putFloat(Float.NaN)
+      badBytes.putFloat(Float.POSITIVE_INFINITY)
+      badBytes.putFloat(Float.NEGATIVE_INFINITY)
+    }
+    badBytes.flip()
+    floatProcessor.queueInput(badBytes)
+    val badOut = floatProcessor.output.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+    while (badOut.hasRemaining()) {
+      val sample = badOut.get()
+      assertTrue("Non-finite input must never emit non-finite sample, got $sample", sample.isFinite())
+    }
+
+    // Feed 200 valid frames and verify BS2B crossfeed + limiter recover with finite non-zero audio.
+    val goodFrames = 200
+    val goodBytes = ByteBuffer.allocate(goodFrames * 6 * 4).order(ByteOrder.LITTLE_ENDIAN)
+    repeat(goodFrames) {
+      repeat(6) {
+        goodBytes.putFloat(0.25f)
+      }
+    }
+    goodBytes.flip()
+    floatProcessor.queueInput(goodBytes)
+    val goodOut = floatProcessor.output.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+    var maxObserved = 0f
+    var count = 0
+    while (goodOut.hasRemaining()) {
+      val sample = goodOut.get()
+      assertTrue("Recovered output must be finite, got $sample at index $count", sample.isFinite())
+      val abs = kotlin.math.abs(sample)
+      if (abs > maxObserved) maxObserved = abs
+      count++
+    }
+    assertTrue("Expected finite recovered audio samples > 0.05f, got max=$maxObserved (count=$count)", maxObserved > 0.05f)
+  }
 }

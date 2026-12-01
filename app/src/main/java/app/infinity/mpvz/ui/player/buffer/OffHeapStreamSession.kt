@@ -10,9 +10,11 @@
 package app.infinity.mpvz.ui.player.buffer
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import androidx.media3.common.C
 import app.infinity.mpvz.utils.device.AdaptiveBufferManager
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
@@ -64,7 +66,7 @@ class AndroidSystemMemoryGuard(
 
   override fun canAllocateNewSlab(forwardBufferedBytes: Long): Boolean {
     if (forwardBufferedBytes < minGuaranteedForwardBytes) return true
-    val now = System.currentTimeMillis()
+    val now = SystemClock.elapsedRealtime()
     if (now - lastQueryElapsedMs < queryIntervalMs) return lastAllowed
     val status = AdaptiveBufferManager.querySystemMemoryStatus(appContext)
     val allowed = !status.isLowMemory && status.availableRamMb >= minFreeSystemRamMb
@@ -91,11 +93,37 @@ internal class OffHeapStreamSession(
   companion object {
     private const val TAG = "mpvZero-OffHeapSession"
     internal const val READ_NEED_SEEK = -2
+
+    private val SENSITIVE_AUTH_HEADERS = setOf("authorization", "proxy-authorization", "cookie")
+
+    internal fun isSensitiveAuthHeader(name: String): Boolean =
+      name.lowercase() in SENSITIVE_AUTH_HEADERS
+
+    internal fun isSameHttpOrigin(urlA: String, urlB: String): Boolean {
+      val a = urlA.toHttpUrlOrNull() ?: return false
+      val b = urlB.toHttpUrlOrNull() ?: return false
+      return a.scheme == b.scheme && a.host == b.host && a.port == b.port
+    }
+
+    internal fun headersForReconnectUrl(
+      originUrl: String,
+      targetUrl: String,
+      headers: Map<String, String>,
+    ): Map<String, String> {
+      if (headers.isEmpty()) return emptyMap()
+      return if (isSameHttpOrigin(originUrl, targetUrl)) {
+        headers
+      } else {
+        headers.filterKeys { !isSensitiveAuthHeader(it) }
+      }
+    }
   }
 
   private val slabSizeBytes = config.slabSizeBytes.coerceAtLeast(1024)
   private val slabCount = maxOf(1, (config.capacityBytes / slabSizeBytes).toInt())
-  private val slabs = arrayOfNulls<OffHeapSlab>(slabCount)
+  private val minEssentialSlabs =
+    minOf(slabCount, maxOf(1, ((config.minGuaranteedForwardBytes + slabSizeBytes - 1L) / slabSizeBytes).toInt()))
+  private val slabMap = HashMap<Long, OffHeapSlab>()
 
   private val lock = ReentrantLock()
   private val dataAvailable = lock.newCondition()
@@ -110,6 +138,8 @@ internal class OffHeapStreamSession(
   private var readPos = 0L
   private var eos = false
   private var terminalError: IOException? = null
+  private var pumpTrimSeq = 0L
+  private var reconnectRequestedGen = 0L
 
   private var resolvedUrl = url
   private var responseHeaders: Map<String, List<String>> = emptyMap()
@@ -251,54 +281,76 @@ internal class OffHeapStreamSession(
     stalePending?.close()
     staleActive?.abort()
 
-    val newConn = opener.open(url, reqHeaders, offset)
-    if (offset > 0L && newConn.rangeStart != offset) {
-      newConn.abort()
-      newConn.close()
-      throw IOException("Server returned unexpected range start ${newConn.rangeStart} for requested offset $offset")
-    }
+    val newConn =
+      try {
+        opener.open(url, reqHeaders, offset).also { openedConn ->
+          if (offset > 0L && openedConn.rangeStart != offset) {
+            openedConn.abort()
+            openedConn.close()
+            throw IOException("Server returned unexpected range start ${openedConn.rangeStart} for requested offset $offset")
+          }
+        }
+      } catch (ioe: IOException) {
+        lock.withLock {
+          if (!closed && generation == targetGen) {
+            windowStart = writePos
+            terminalError = ioe
+            dataAvailable.signalAll()
+          }
+        }
+        throw ioe
+      } catch (t: Throwable) {
+        val wrapped = IOException("Unexpected error opening stream", t)
+        lock.withLock {
+          if (!closed && generation == targetGen) {
+            windowStart = writePos
+            terminalError = wrapped
+            dataAvailable.signalAll()
+          }
+        }
+        throw t
+      }
     val attachOffset = if (newConn.rangeStart == 0L && offset == 0L) 0L else offset
 
-    var abortedBecauseSuperseded = false
-    val result = lock.withLock {
-      if (closed || generation != targetGen) {
-        abortedBecauseSuperseded = true
-        throw IOException("Seek superseded by newer operation")
+    return try {
+      lock.withLock {
+        if (closed || generation != targetGen) {
+          throw IOException("Seek superseded by newer operation")
+        }
+        hasBeenPromoted = true
+        seekEpoch++
+        windowStart = attachOffset
+        writePos = attachOffset
+        readPos = attachOffset
+        eos = false
+        terminalError = null
+        reconnectRequestedGen = 0L
+
+        resolvedUrl = newConn.resolvedUrl
+        responseHeaders = newConn.responseHeaders
+        requestHeaders = reqHeaders.toMap()
+        if (newConn.totalResourceLength >= 0L) {
+          totalResourceLength = newConn.totalResourceLength
+        }
+        supportsRange = newConn.supportsRange
+        consumerAttached = true
+
+        pendingConnection = newConn
+        pendingConnectionGen = targetGen
+        ensurePumpStartedLocked()
+
+        SessionAttachResult(
+          seekEpoch = seekEpoch,
+          totalResourceLength = totalResourceLength,
+          resolvedUrl = resolvedUrl,
+          responseHeaders = responseHeaders,
+        )
       }
-      hasBeenPromoted = true
-      seekEpoch++
-      windowStart = attachOffset
-      writePos = attachOffset
-      readPos = attachOffset
-      eos = false
-      terminalError = null
-
-      resolvedUrl = newConn.resolvedUrl
-      responseHeaders = newConn.responseHeaders
-      requestHeaders = reqHeaders.toMap()
-      if (newConn.totalResourceLength >= 0L) {
-        totalResourceLength = newConn.totalResourceLength
-      }
-      supportsRange = newConn.supportsRange
-      consumerAttached = true
-
-      pendingConnection = newConn
-      pendingConnectionGen = targetGen
-      ensurePumpStartedLocked()
-
-      SessionAttachResult(
-        seekEpoch = seekEpoch,
-        totalResourceLength = totalResourceLength,
-        resolvedUrl = resolvedUrl,
-        responseHeaders = responseHeaders,
-      )
-    }
-
-    if (abortedBecauseSuperseded) {
+    } catch (t: Throwable) {
       newConn.abort()
       newConn.close()
+      throw t
     }
-    return result
   }
 
   fun detachConsumer() {
@@ -330,7 +382,14 @@ internal class OffHeapStreamSession(
         return READ_NEED_SEEK
       }
 
-      while (!closed && expectedEpoch == seekEpoch && offset >= writePos && !eos && terminalError == null) {
+      while (
+        !closed &&
+        expectedEpoch == seekEpoch &&
+        offset >= writePos &&
+        !eos &&
+        terminalError == null &&
+        pumpRunning
+      ) {
         if (totalResourceLength in 0L..offset) {
           return C.RESULT_END_OF_INPUT
         }
@@ -361,9 +420,8 @@ internal class OffHeapStreamSession(
 
       while (remaining > 0) {
         val globalSlab = cursor / slabSizeBytes
-        val slot = (globalSlab % slabCount).toInt()
         val slabOffset = (cursor % slabSizeBytes).toInt()
-        val slab = slabs[slot] ?: break
+        val slab = slabMap[globalSlab] ?: break
         val chunk = minOf(remaining, slabSizeBytes - slabOffset)
         slab.read(slabOffset, dst, outPos, chunk)
         cursor += chunk
@@ -380,9 +438,53 @@ internal class OffHeapStreamSession(
     }
   }
 
+  internal fun allocatedSlabCount(): Int = lock.withLock { slabMap.size }
+
+  internal fun trimOneSurplusSlab(): Boolean {
+    var connToAbort: HttpStreamConnection? = null
+    val removedSlab: OffHeapSlab? =
+      lock.withLock {
+        if (closed || slabMap.size <= 1) return@withLock null
+        val readSlab = readPos / slabSizeBytes
+        val backKey = slabMap.keys.filter { it < readSlab }.minOrNull()
+        if (backKey != null) {
+          val removed = slabMap.remove(backKey)
+          windowStart = maxOf(windowStart, (backKey + 1L) * slabSizeBytes)
+          return@withLock removed
+        }
+        if (!supportsRange) return@withLock null
+        val tailKey = slabMap.keys.maxOrNull() ?: return@withLock null
+        if (tailKey <= readSlab) return@withLock null
+        val removed = slabMap.remove(tailKey)
+        val slabStart = tailKey * slabSizeBytes
+        if (writePos > slabStart) {
+          writePos = slabStart
+          eos = false
+          pumpTrimSeq++
+          reconnectRequestedGen = generation
+          connToAbort = activeConnection ?: pendingConnection
+          if (pendingConnection === connToAbort) {
+            pendingConnection = null
+          }
+          if (activeConnection === connToAbort) {
+            activeConnection = null
+          }
+          activelyDownloading = false
+          spaceAvailable.signalAll()
+          controlSignal.signalAll()
+          ensurePumpStartedLocked()
+        }
+        removed
+      }
+    connToAbort?.abort()
+    removedSlab?.close()
+    return removedSlab != null
+  }
+
   fun release() {
     var stalePending: HttpStreamConnection?
     var staleActive: HttpStreamConnection?
+    val slabsToClose: List<OffHeapSlab>
     lock.withLock {
       if (closed) return
       closed = true
@@ -393,14 +495,13 @@ internal class OffHeapStreamSession(
       pendingConnection = null
       staleActive = activeConnection
       activeConnection = null
-      for (i in slabs.indices) {
-        slabs[i]?.close()
-        slabs[i] = null
-      }
+      slabsToClose = slabMap.values.toList()
+      slabMap.clear()
       dataAvailable.signalAll()
       spaceAvailable.signalAll()
       controlSignal.signalAll()
     }
+    slabsToClose.forEach { it.close() }
     stalePending?.abort()
     stalePending?.close()
     staleActive?.abort()
@@ -425,54 +526,78 @@ internal class OffHeapStreamSession(
   }
 
   private fun runPumpWorker(workerToken: Long) {
-    while (true) {
-      val myGen: Long
-      val initialConn: HttpStreamConnection
-      val streamUrl: String
-      val reqHeaders: Map<String, String>
-      val knownTotal: Long
-      val rangeSupported: Boolean
+    try {
+      while (true) {
+        val myGen: Long
+        val initialConn: HttpStreamConnection?
+        val streamUrl: String
+        val reqHeaders: Map<String, String>
+        val knownTotal: Long
+        val rangeSupported: Boolean
 
-      lock.withLock {
-        if (closed || workerToken != latestWorkerToken) {
-          if (workerToken == latestWorkerToken) {
+        lock.withLock {
+          if (closed || workerToken != latestWorkerToken) {
+            if (workerToken == latestWorkerToken) {
+              pumpRunning = false
+              activelyDownloading = false
+            }
+            return
+          }
+          val nextConn = pendingConnection
+          val hasPendingReconnect =
+            nextConn == null &&
+              reconnectRequestedGen == generation &&
+              !eos &&
+              terminalError == null
+          if ((nextConn == null || pendingConnectionGen != generation) && !hasPendingReconnect) {
             pumpRunning = false
             activelyDownloading = false
+            return
           }
-          return
+          if (nextConn != null && pendingConnectionGen == generation) {
+            pendingConnection = null
+            initialConn = nextConn
+          } else {
+            initialConn = null
+          }
+          myGen = generation
+          streamUrl = resolvedUrl
+          reqHeaders = requestHeaders
+          knownTotal = totalResourceLength
+          rangeSupported = supportsRange
+          activelyDownloading = true
         }
-        val nextConn = pendingConnection
-        if (nextConn == null || pendingConnectionGen != generation) {
+
+        drainGeneration(
+          myGen = myGen,
+          workerToken = workerToken,
+          initialConn = initialConn,
+          streamUrl = streamUrl,
+          reqHeaders = reqHeaders,
+          initialTotalLength = knownTotal,
+          rangeSupported = rangeSupported,
+        )
+      }
+    } catch (t: Throwable) {
+      val currentGen = lock.withLock { generation }
+      val err = if (t is IOException) t else IOException("Off-heap pump worker terminated", t)
+      failGeneration(currentGen, err)
+    } finally {
+      lock.withLock {
+        if (workerToken == latestWorkerToken) {
           pumpRunning = false
           activelyDownloading = false
-          return
+          pumpBlockingOpen = false
         }
-        pendingConnection = null
-        myGen = generation
-        initialConn = nextConn
-        streamUrl = resolvedUrl
-        reqHeaders = requestHeaders
-        knownTotal = totalResourceLength
-        rangeSupported = supportsRange
-        activelyDownloading = true
+        dataAvailable.signalAll()
       }
-
-      drainGeneration(
-        myGen = myGen,
-        workerToken = workerToken,
-        initialConn = initialConn,
-        streamUrl = streamUrl,
-        reqHeaders = reqHeaders,
-        initialTotalLength = knownTotal,
-        rangeSupported = rangeSupported,
-      )
     }
   }
 
   private fun drainGeneration(
     myGen: Long,
     workerToken: Long,
-    initialConn: HttpStreamConnection,
+    initialConn: HttpStreamConnection?,
     streamUrl: String,
     reqHeaders: Map<String, String>,
     initialTotalLength: Long,
@@ -488,29 +613,42 @@ internal class OffHeapStreamSession(
 
     try {
       while (true) {
+        val trimSeqAtLoopStart: Long
+        val immediateTrimReconnect: Boolean
         lock.withLock {
           if (closed || generation != myGen || workerToken != latestWorkerToken) return
+          immediateTrimReconnect = (reconnectRequestedGen == myGen)
+          if (immediateTrimReconnect) {
+            reconnectRequestedGen = 0L
+          }
+          trimSeqAtLoopStart = pumpTrimSeq
         }
 
         if (conn == null) {
           val reconnectOffset = lock.withLock { writePos }
-          val backoffMs = config.reconnectBaseDelayMs shl retryCount.coerceAtMost(4)
+          val backoffMs = if (immediateTrimReconnect) 0L else (config.reconnectBaseDelayMs shl retryCount.coerceAtMost(4))
           lock.withLock {
             if (closed || generation != myGen || workerToken != latestWorkerToken) return
-            pumpBlockingOpen = true
-            try {
-              controlSignal.await(backoffMs, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-              return
-            } finally {
-              pumpBlockingOpen = false
+            if (backoffMs > 0L) {
+              pumpBlockingOpen = true
+              try {
+                controlSignal.await(backoffMs, TimeUnit.MILLISECONDS)
+              } catch (ie: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+              } finally {
+                if (workerToken == latestWorkerToken) {
+                  pumpBlockingOpen = false
+                }
+              }
             }
             if (closed || generation != myGen || workerToken != latestWorkerToken) return
             pumpBlockingOpen = true
           }
 
+          val scopedHeaders = headersForReconnectUrl(url, activeReconnectUrl, reqHeaders)
           val reopened = try {
-            opener.open(activeReconnectUrl, reqHeaders, reconnectOffset)
+            opener.open(activeReconnectUrl, scopedHeaders, reconnectOffset)
           } catch (httpErr: HttpOpenException) {
             val expiredRedirect =
               !fellBackToOriginUrl && httpErr.responseCode in setOf(401, 403, 410)
@@ -524,9 +662,11 @@ internal class OffHeapStreamSession(
               retryCount++
               continue
             }
-            val isPermanent = httpErr.responseCode in 400..499 &&
-              httpErr.responseCode != 408 &&
-              httpErr.responseCode != 429
+            val isPermanent =
+              httpErr.responseCode == 200 ||
+                (httpErr.responseCode in 400..499 &&
+                  httpErr.responseCode != 408 &&
+                  httpErr.responseCode != 429)
             if (isPermanent || retryCount >= config.maxReconnectAttempts) {
               failGeneration(myGen, httpErr)
               return
@@ -542,7 +682,9 @@ internal class OffHeapStreamSession(
             continue
           } finally {
             lock.withLock {
-              pumpBlockingOpen = false
+              if (workerToken == latestWorkerToken) {
+                pumpBlockingOpen = false
+              }
             }
           }
 
@@ -567,19 +709,28 @@ internal class OffHeapStreamSession(
         }
 
         val currentConn = conn ?: continue
+        var abortBeforeRead = false
+        val connTrimSeq: Long
         lock.withLock {
           if (closed || generation != myGen || workerToken != latestWorkerToken) {
-            currentConn.abort()
-            currentConn.close()
-            conn = null
-            return
+            abortBeforeRead = true
+            connTrimSeq = trimSeqAtLoopStart
+          } else {
+            activeConnection = currentConn
+            activelyDownloading = true
+            connTrimSeq = pumpTrimSeq
           }
-          activeConnection = currentConn
-          activelyDownloading = true
+        }
+        if (abortBeforeRead) {
+          currentConn.abort()
+          currentConn.close()
+          conn = null
+          return
         }
 
         var streamError: IOException? = null
         var hitEof = false
+        var trimmedMidStream = false
         try {
           while (true) {
             val readCount = currentConn.read(stagingBuf, 0, stagingBuf.size)
@@ -589,8 +740,10 @@ internal class OffHeapStreamSession(
             }
             if (readCount == 0) continue
             retryCount = 0
-            if (!writeToRing(myGen, stagingBuf, readCount)) {
-              return
+            if (!writeToRing(myGen, connTrimSeq, stagingBuf, readCount)) {
+              trimmedMidStream = lock.withLock { generation == myGen && !closed && pumpTrimSeq != connTrimSeq }
+              if (!trimmedMidStream) return
+              break
             }
           }
         } catch (ioe: IOException) {
@@ -605,10 +758,22 @@ internal class OffHeapStreamSession(
           conn = null
         }
 
-        val shouldExit = lock.withLock {
-          closed || generation != myGen || workerToken != latestWorkerToken
-        }
+        val (shouldExit, wasTrimmedNow) =
+          lock.withLock {
+            val exit = closed || generation != myGen || workerToken != latestWorkerToken
+            val trimmed = (reconnectRequestedGen == myGen) || (pumpTrimSeq != connTrimSeq)
+            exit to trimmed
+          }
         if (shouldExit) return
+        if (trimmedMidStream || wasTrimmedNow) {
+          retryCount = 0
+          lock.withLock {
+            if (workerToken == latestWorkerToken && generation == myGen) {
+              activelyDownloading = false
+            }
+          }
+          continue
+        }
 
         val currentWritePos = lock.withLock { writePos }
         if (hitEof && (knownTotal < 0L || currentWritePos >= knownTotal)) {
@@ -636,7 +801,11 @@ internal class OffHeapStreamSession(
           "Stream interrupted at $currentWritePos/$knownTotal bytes, " +
             "retrying ($retryCount/${config.maxReconnectAttempts})",
         )
-        lock.withLock { activelyDownloading = false }
+        lock.withLock {
+          if (workerToken == latestWorkerToken && generation == myGen) {
+            activelyDownloading = false
+          }
+        }
       }
     } finally {
       conn?.let { leftover ->
@@ -644,7 +813,9 @@ internal class OffHeapStreamSession(
         leftover.close()
       }
       lock.withLock {
-        activelyDownloading = false
+        if (workerToken == latestWorkerToken && generation == myGen) {
+          activelyDownloading = false
+        }
       }
     }
   }
@@ -659,83 +830,130 @@ internal class OffHeapStreamSession(
     }
   }
 
-  private fun writeToRing(myGen: Long, stagingBuf: ByteArray, bytesRead: Int): Boolean {
+  private fun writeToRing(
+    myGen: Long,
+    expectedTrimSeq: Long,
+    stagingBuf: ByteArray,
+    bytesRead: Int,
+  ): Boolean {
     var stagingOffset = 0
     while (stagingOffset < bytesRead) {
-      var needAllocSlot = -1
+      var needAllocSlot = -1L
       var forwardAheadForGuard = 0L
 
       lock.withLock {
-        while (!closed && generation == myGen) {
+        while (!closed && generation == myGen && pumpTrimSeq == expectedTrimSeq) {
           val keepStart = maxOf(windowStart, readPos - config.backWindowBytes)
           val firstNeededSlab = keepStart / slabSizeBytes
-          val maxWritableOffset = (firstNeededSlab + slabCount) * slabSizeBytes
-          val room = maxWritableOffset - writePos
-          if (room > 0L) {
-            val globalSlab = writePos / slabSizeBytes
-            val slot = (globalSlab % slabCount).toInt()
-            val existingSlab = slabs[slot]
-            if (existingSlab != null) {
-              val evictedWindowFloor = (globalSlab - slabCount + 1L) * slabSizeBytes
-              if (evictedWindowFloor > windowStart) {
-                windowStart = evictedWindowFloor
-              }
-              val slabOffset = (writePos % slabSizeBytes).toInt()
-              val maxByRoom = minOf(room, Int.MAX_VALUE.toLong()).toInt()
-              val chunk = minOf(bytesRead - stagingOffset, slabSizeBytes - slabOffset, maxByRoom)
-              existingSlab.write(slabOffset, stagingBuf, stagingOffset, chunk)
-              writePos += chunk
-              stagingOffset += chunk
-              dataAvailable.signalAll()
-              break
-            } else {
-              needAllocSlot = slot
-              forwardAheadForGuard = (writePos - readPos).coerceAtLeast(0L)
-              break
-            }
+          val readSlab = readPos / slabSizeBytes
+          val globalSlab = writePos / slabSizeBytes
+
+          val existingSlab = slabMap[globalSlab]
+          if (existingSlab != null) {
+            val slabOffset = (writePos % slabSizeBytes).toInt()
+            val chunk = minOf(bytesRead - stagingOffset, slabSizeBytes - slabOffset)
+            existingSlab.write(slabOffset, stagingBuf, stagingOffset, chunk)
+            writePos += chunk
+            stagingOffset += chunk
+            dataAvailable.signalAll()
+            break
           }
+
+          // 1. Reuse stale slabs left behind from prior forward/backward seeks before allocating.
+          val staleFutureKey = slabMap.keys.filter { it * slabSizeBytes >= writePos && it != globalSlab }.maxOrNull()
+          if (staleFutureKey != null) {
+            val reused = slabMap.remove(staleFutureKey)!!
+            slabMap[globalSlab] = reused
+            continue
+          }
+          val evictableBackKey =
+            slabMap.keys
+              .filter { key ->
+                key < firstNeededSlab || (slabCount == 1 && key < readSlab)
+              }.minOrNull()
+          if (evictableBackKey != null) {
+            val reused = slabMap.remove(evictableBackKey)!!
+            windowStart = maxOf(windowStart, (evictableBackKey + 1L) * slabSizeBytes)
+            slabMap[globalSlab] = reused
+            continue
+          }
+
+          if (slabMap.size < slabCount) {
+            needAllocSlot = globalSlab
+            forwardAheadForGuard = (writePos - readPos).coerceAtLeast(0L)
+            break
+          }
+
           try {
             activelyDownloading = false
             spaceAvailable.await()
           } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
             return false
           }
         }
-        if (closed || generation != myGen) return false
+        if (closed || generation != myGen || pumpTrimSeq != expectedTrimSeq) return false
         activelyDownloading = true
       }
 
-      if (needAllocSlot >= 0) {
-        if (!memoryGuard.canAllocateNewSlab(forwardAheadForGuard)) {
+      if (needAllocSlot >= 0L) {
+        val essentialNeed = lock.withLock { slabMap.size < minEssentialSlabs }
+        if (!essentialNeed && !memoryGuard.canAllocateNewSlab(forwardAheadForGuard)) {
           lock.withLock {
-            if (closed || generation != myGen) return false
-            activelyDownloading = false
-            runCatching { spaceAvailable.await(1_000L, TimeUnit.MILLISECONDS) }
-            if (closed || generation != myGen) return false
+            if (closed || generation != myGen || pumpTrimSeq != expectedTrimSeq) return false
+            val readSlab = readPos / slabSizeBytes
+            val backKey = slabMap.keys.filter { it < readSlab }.minOrNull()
+            if (backKey != null) {
+              val reused = slabMap.remove(backKey)!!
+              windowStart = maxOf(windowStart, (backKey + 1L) * slabSizeBytes)
+              slabMap[needAllocSlot] = reused
+            } else {
+              activelyDownloading = false
+              try {
+                spaceAvailable.await(500L, TimeUnit.MILLISECONDS)
+              } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+              }
+            }
+            if (closed || generation != myGen || pumpTrimSeq != expectedTrimSeq) return false
           }
           continue
         }
 
-        if (lock.withLock { closed || generation != myGen }) return false
+        if (lock.withLock { closed || generation != myGen || pumpTrimSeq != expectedTrimSeq }) return false
 
         val newSlab = try {
           slabAllocator.allocate(slabSizeBytes)
         } catch (t: Throwable) {
           Log.w(TAG, "Off-heap slab allocation deferred (${slabSizeBytes}B)", t)
           lock.withLock {
-            if (closed || generation != myGen) return false
-            activelyDownloading = false
-            runCatching { spaceAvailable.await(1_500L, TimeUnit.MILLISECONDS) }
-            if (closed || generation != myGen) return false
+            if (closed || generation != myGen || pumpTrimSeq != expectedTrimSeq) return false
+            val readSlab = readPos / slabSizeBytes
+            val backKey = slabMap.keys.filter { it < readSlab }.minOrNull()
+            if (backKey != null) {
+              val reused = slabMap.remove(backKey)!!
+              windowStart = maxOf(windowStart, (backKey + 1L) * slabSizeBytes)
+              slabMap[needAllocSlot] = reused
+            } else {
+              activelyDownloading = false
+              try {
+                spaceAvailable.await(500L, TimeUnit.MILLISECONDS)
+              } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+              }
+            }
+            if (closed || generation != myGen || pumpTrimSeq != expectedTrimSeq) return false
           }
           continue
         }
 
         lock.withLock {
-          if (closed || generation != myGen || slabs[needAllocSlot] != null) {
+          if (closed || generation != myGen || pumpTrimSeq != expectedTrimSeq || slabMap.containsKey(needAllocSlot)) {
             newSlab.close()
           } else {
-            slabs[needAllocSlot] = newSlab
+            slabMap[needAllocSlot] = newSlab
           }
         }
       }
@@ -749,16 +967,22 @@ private class BudgetExceededException(message: String) : IOException(message)
 internal class BudgetedSlabAllocator(
   private val delegate: OffHeapSlabAllocator,
   private val maxTotalBytes: Long,
+  private val reclaimBudget: ((Long) -> Boolean)? = null,
 ) : OffHeapSlabAllocator {
   private val allocatedBytes = AtomicLong(0L)
 
   fun currentAllocatedBytes(): Long = allocatedBytes.get()
 
   override fun allocate(capacityBytes: Int): OffHeapSlab {
+    var reclaimAttempts = 0
     while (true) {
       val current = allocatedBytes.get()
       val next = current + capacityBytes.toLong()
       if (next > maxTotalBytes) {
+        if (reclaimAttempts < 3 && reclaimBudget?.invoke(capacityBytes.toLong()) == true) {
+          reclaimAttempts++
+          continue
+        }
         throw BudgetExceededException("Off-heap budget reached: $current / $maxTotalBytes")
       }
       if (allocatedBytes.compareAndSet(current, next)) break
@@ -801,9 +1025,14 @@ class OffHeapStreamSessionManager(
   private val memoryGuard: SystemMemoryGuard,
   private val maxConcurrentSessions: Int = 2,
 ) {
-  private val budgetedAllocator = BudgetedSlabAllocator(slabAllocator, config.capacityBytes)
   private val sessionsLock = Any()
   private val sessions = LinkedHashMap<String, OffHeapStreamSession>()
+  private val budgetedAllocator =
+    BudgetedSlabAllocator(
+      delegate = slabAllocator,
+      maxTotalBytes = config.capacityBytes,
+      reclaimBudget = { reclaimBudgetForAllocation() },
+    )
 
   val capacityBytes: Long
     get() = config.capacityBytes
@@ -812,35 +1041,37 @@ class OffHeapStreamSessionManager(
     get() = config.capacityBytes > 0L
 
   internal fun getOrCreateSession(url: String): OffHeapStreamSession {
-    synchronized(sessionsLock) {
-      sessions[url]?.let { return it }
-      if (sessions.size >= maxConcurrentSessions) {
-        evictOldestIdleSessionLocked()
+    var evicted: OffHeapStreamSession? = null
+    val session =
+      synchronized(sessionsLock) {
+        sessions[url]?.let { return@synchronized it }
+        if (sessions.size >= maxConcurrentSessions) {
+          evicted = removeOldestIdleSessionLocked()
+        }
+        val created = OffHeapStreamSession(
+          url = url,
+          config = config,
+          opener = opener,
+          slabAllocator = budgetedAllocator,
+          memoryGuard = memoryGuard,
+        )
+        sessions[url] = created
+        created
       }
-      val created = OffHeapStreamSession(
-        url = url,
-        config = config,
-        opener = opener,
-        slabAllocator = budgetedAllocator,
-        memoryGuard = memoryGuard,
-      )
-      sessions[url] = created
-      return created
-    }
+    evicted?.release()
+    return session
   }
 
   fun totalBufferedAheadBytes(): Long {
-    synchronized(sessionsLock) {
-      return sessions.values.sumOf { it.bufferedAheadBytes() }
-    }
+    val snapshot = synchronized(sessionsLock) { sessions.values.toList() }
+    return snapshot.sumOf { it.bufferedAheadBytes() }
   }
 
   fun allocatedOffHeapBytes(): Long = budgetedAllocator.currentAllocatedBytes()
 
   fun isActivelyDownloading(): Boolean {
-    synchronized(sessionsLock) {
-      return sessions.values.any { it.isActivelyDownloading() }
-    }
+    val snapshot = synchronized(sessionsLock) { sessions.values.toList() }
+    return snapshot.any { it.isActivelyDownloading() }
   }
 
   fun releaseAll() {
@@ -854,13 +1085,47 @@ class OffHeapStreamSessionManager(
     }
   }
 
-  private fun evictOldestIdleSessionLocked() {
+  private fun reclaimBudgetForAllocation(): Boolean {
+    var idleToRelease: OffHeapStreamSession? = null
+    val activeSnapshot: List<OffHeapStreamSession>
+    synchronized(sessionsLock) {
+      val idleEntry =
+        sessions.entries
+          .filter { !it.value.isConsumerAttached() && it.value.allocatedSlabCount() > 0 }
+          .minByOrNull { it.value.lastUsedAtMs() }
+      if (idleEntry != null) {
+        sessions.remove(idleEntry.key)
+        idleToRelease = idleEntry.value
+        activeSnapshot = emptyList()
+      } else {
+        activeSnapshot = sessions.values.toList()
+      }
+    }
+    idleToRelease?.let {
+      it.release()
+      return true
+    }
+    if (activeSnapshot.isEmpty()) return false
+    val slabBytes = config.slabSizeBytes.coerceAtLeast(1024).toLong()
+    val totalSlabs = maxOf(1, (config.capacityBytes / slabBytes).toInt())
+    val fairShareSlabs = maxOf(1, totalSlabs / activeSnapshot.size)
+    val victims =
+      activeSnapshot
+        .filter { it.allocatedSlabCount() > fairShareSlabs }
+        .sortedByDescending { it.allocatedSlabCount() }
+    for (victim in victims) {
+      if (victim.trimOneSurplusSlab()) return true
+    }
+    return false
+  }
+
+  private fun removeOldestIdleSessionLocked(): OffHeapStreamSession? {
     val candidateEntry = sessions.entries
       .filter { !it.value.isConsumerAttached() }
       .minByOrNull { it.value.lastUsedAtMs() }
       ?: sessions.entries.minByOrNull { it.value.lastUsedAtMs() }
-      ?: return
+      ?: return null
     sessions.remove(candidateEntry.key)
-    candidateEntry.value.release()
+    return candidateEntry.value
   }
 }

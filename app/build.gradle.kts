@@ -53,7 +53,7 @@ android {
     targetSdk = 36
     // Stable occupies the top of its version band. Preview uses the next band's commit-count
     // offset, so Stable -> Preview -> newer Preview -> next Stable is always an Android upgrade.
-    versionCode = 1
+    versionCode = stableVersionCode
     versionName = "1.0.0"
 
     resourceConfigurations += listOf("en", "ar", "de", "es", "fr", "hi", "ja", "pt-rBR", "ru", "zh-rCN")
@@ -149,8 +149,8 @@ android {
         if (releaseSigning?.storeFile?.exists() == true) {
           releaseSigning
         } else {
-          logger.lifecycle("⚠️ Release keystore not found. Falling back to debug signing config.")
-          signingConfigs.getByName("debug")
+          logger.lifecycle("⚠️ Release keystore not found. Leaving release APKs unsigned for CI signing.")
+          null
         }
       ndk {
         debugSymbolLevel = "none"
@@ -245,7 +245,7 @@ androidComponents {
       }
 
       val channelVersionCode =
-        if (variant.buildType == "preview") previewVersionCode else (output.versionCode.orNull ?: stableVersionCode)
+        if (variant.buildType == "preview") previewVersionCode else stableVersionCode
       output.versionCode.set(channelVersionCode * 10 + (abiCodes[abi] ?: 0))
     }
   }

@@ -12,6 +12,7 @@ package app.infinity.mpvz.domain.update
 import android.content.Context
 import android.os.Build
 import app.infinity.mpvz.BuildConfig
+import app.infinity.mpvz.network.SharedHttpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -19,16 +20,21 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 class UpdateManager(
   private val context: Context,
 ) {
-  private val client = OkHttpClient()
+  private val client =
+    SharedHttpClient.derive {
+      connectTimeout(20, TimeUnit.SECONDS)
+      readTimeout(60, TimeUnit.SECONDS)
+    }
   private val json = Json { ignoreUnknownKeys = true }
 
   suspend fun checkForUpdate(
@@ -140,16 +146,22 @@ class UpdateManager(
       selectBestApkAsset(release.assets)
         ?: throw Exception("No compatible APK asset found")
 
-    val destination = File(context.externalCacheDir, asset.name)
-    return downloadApk(asset.downloadUrl, destination)
+    val safeName = safeApkName(asset.name)
+    val destination = File(apkCacheDir(), safeName)
+    return downloadApk(
+      url = asset.downloadUrl,
+      destination = destination,
+      expectedSize = asset.size,
+      expectedSha256 = asset.sha256,
+    )
   }
 
   private fun selectBestApkAsset(assets: List<Asset>): Asset? {
     val deviceArch = getDeviceArchitecture()
-      val compatibleAssets =
+    val compatibleAssets =
       assets.filter { asset ->
-        (asset.name.startsWith("Mpv", ignoreCase = true) ||
-          asset.name.startsWith("mpv-infinity-", ignoreCase = true)) &&
+        (asset.name.startsWith("mpvZero-", ignoreCase = true) ||
+          asset.name.startsWith("Mpv", ignoreCase = true)) &&
           asset.name.endsWith(".apk", ignoreCase = true) &&
           asset.name.matchesApkVariant(BuildConfig.UPDATE_APK_VARIANT)
       }
@@ -217,37 +229,92 @@ class UpdateManager(
     }
   }
 
+  private fun apkCacheDir(): File = context.externalCacheDir ?: context.cacheDir
+
+  private fun safeApkName(rawName: String): String {
+    val base = File(rawName.replace('\\', '/')).name
+    if (base.isBlank() || base == "." || base == ".." || base.contains("..") || !base.endsWith(".apk", ignoreCase = true)) {
+      throw IOException("Invalid APK asset filename: $rawName")
+    }
+    return base
+  }
+
   private fun downloadApk(
     url: String,
     destination: File,
+    expectedSize: Long,
+    expectedSha256: String?,
   ): Flow<Float> =
     flow {
-      val request = Request.Builder().url(url).build()
-      client.newCall(request).execute().use { response ->
-        if (!response.isSuccessful) throw IOException("Unexpected code $response")
+      destination.parentFile?.mkdirs()
+      val partFile = File(destination.parentFile, "${destination.name}.part")
+      if (partFile.exists()) partFile.delete()
 
-        response.body.use { body ->
-          val contentLength = body.contentLength()
-          val inputStream = body.byteStream()
-          FileOutputStream(destination).use { outputStream ->
-            val buffer = ByteArray(8 * 1024)
-            var bytesRead: Int
+      val request = Request.Builder().url(url).build()
+      try {
+        client.newCall(request).execute().use { response ->
+          if (!response.isSuccessful) throw IOException("Unexpected code $response")
+
+          response.body.use { body ->
+            val contentLength = body.contentLength()
+            val inputStream = body.byteStream()
+            val digest = MessageDigest.getInstance("SHA-256")
             var totalBytesRead: Long = 0
 
-            while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-              outputStream.write(buffer, 0, bytesRead)
-              totalBytesRead += bytesRead
-              val progress =
-                if (contentLength > 0) {
-                  (totalBytesRead.toFloat() / contentLength.toFloat()) * 100
-                } else {
-                  -1f
+            FileOutputStream(partFile).use { outputStream ->
+              val buffer = ByteArray(8 * 1024)
+              var bytesRead: Int
+              val effectiveTotal =
+                when {
+                  contentLength > 0L -> contentLength
+                  expectedSize > 0L -> expectedSize
+                  else -> -1L
                 }
-              emit(progress)
+
+              while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                outputStream.write(buffer, 0, bytesRead)
+                digest.update(buffer, 0, bytesRead)
+                totalBytesRead += bytesRead
+                val progress =
+                  if (effectiveTotal > 0L) {
+                    ((totalBytesRead.toFloat() / effectiveTotal.toFloat()) * 100f).coerceIn(0f, 99.9f)
+                  } else {
+                    -1f
+                  }
+                emit(progress)
+              }
+              outputStream.fd.sync()
             }
-            outputStream.flush()
+
+            if (totalBytesRead <= 0L) {
+              throw IOException("Downloaded APK is empty")
+            }
+            if (contentLength > 0L && totalBytesRead != contentLength) {
+              throw IOException("Incomplete APK download ($totalBytesRead / $contentLength bytes)")
+            }
+            if (expectedSize > 0L && totalBytesRead != expectedSize) {
+              throw IOException("Downloaded APK size mismatch ($totalBytesRead / $expectedSize bytes)")
+            }
+            val expectedHash = expectedSha256?.trim()?.takeIf { it.isNotEmpty() }
+            if (expectedHash != null) {
+              val actualHash = digest.digest().joinToString("") { "%02x".format(it) }
+              if (!actualHash.equals(expectedHash, ignoreCase = true)) {
+                throw IOException("APK SHA-256 verification failed")
+              }
+            }
+
+            if (destination.exists() && !destination.delete()) {
+              throw IOException("Unable to replace existing APK file")
+            }
+            if (!partFile.renameTo(destination)) {
+              throw IOException("Failed to finalize downloaded APK")
+            }
             emit(100f)
           }
+        }
+      } finally {
+        if (partFile.exists()) {
+          partFile.delete()
         }
       }
     }.flowOn(Dispatchers.IO)
@@ -259,8 +326,15 @@ class UpdateManager(
     }
 
     val asset = selectBestApkAsset(release.assets) ?: return null
-    val file = File(context.externalCacheDir, asset.name)
-    return if (file.exists()) file else null
+    val safeName = runCatching { safeApkName(asset.name) }.getOrNull() ?: return null
+    val file = File(apkCacheDir(), safeName)
+    if (!file.exists()) return null
+    val length = file.length()
+    if (length <= 0L || (asset.size > 0L && length != asset.size)) {
+      runCatching { file.delete() }
+      return null
+    }
+    return file
   }
 
   fun clearCache() {
@@ -269,8 +343,12 @@ class UpdateManager(
       return
     }
 
-    context.externalCacheDir?.listFiles()?.forEach {
-      if (it.name.endsWith(".apk")) it.delete()
+    listOfNotNull(context.externalCacheDir, context.cacheDir).forEach { dir ->
+      dir.listFiles()?.forEach { file ->
+        if (file.name.endsWith(".apk") || file.name.endsWith(".apk.part")) {
+          file.delete()
+        }
+      }
     }
   }
 

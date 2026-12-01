@@ -57,7 +57,8 @@ class ScriptCurlBridge(
     private fun isValidHeaderName(name: String): Boolean =
       name.isNotEmpty() && name.all { it.code in 33..126 && it != ':' }
 
-    private fun containsCrlf(value: String): Boolean = value.any { it == '\r' || it == '\n' }
+    private fun isValidHeaderValue(value: String): Boolean =
+      value.all { ch -> ch == '\t' || ch.code in 0x20..0x7e }
   }
 
   private val json =
@@ -91,7 +92,7 @@ class ScriptCurlBridge(
   )
 
   fun handleRequest(rawJson: String) {
-    Log.d(TAG, "Received curl_request: $rawJson")
+    Log.d(TAG, "Received curl_request (${rawJson.length} chars)")
 
     val request =
       try {
@@ -298,36 +299,36 @@ class ScriptCurlBridge(
     val url = request.url.toHttpUrlOrNull() ?: return fail("Invalid or non-HTTP(S) URL")
 
     if (request.headers.size > MAX_HEADER_COUNT) return fail("Too many headers")
-    if (containsCrlf(request.content_type)) return fail("Invalid content type")
+    if (!isValidHeaderValue(request.content_type)) return fail("Invalid content type")
     request.headers.forEach { (name, value) ->
-      if (!isValidHeaderName(name) || containsCrlf(value)) return fail("Invalid header")
+      if (!isValidHeaderName(name) || !isValidHeaderValue(value)) return fail("Invalid header")
     }
 
-    val body =
-      when {
-        method !in METHODS_WITH_BODY -> null
-        else ->
-          (request.body ?: "").toByteArray()
-            .toRequestBody(request.content_type.ifBlank { null }?.toMediaTypeOrNull())
-      }
-
-    val httpRequest =
-      Request
-        .Builder()
-        .url(url)
-        .method(method, body)
-        .header("User-Agent", USER_AGENT)
-        .apply { request.headers.forEach { (name, value) -> header(name, value) } }
-        .build()
-
-    val client =
-      SharedHttpClient.derive {
-        connectTimeout(timeoutSec.toLong(), TimeUnit.SECONDS)
-        readTimeout(timeoutSec.toLong(), TimeUnit.SECONDS)
-        callTimeout(timeoutSec.toLong(), TimeUnit.SECONDS)
-      }
-
     return try {
+      val body =
+        when {
+          method !in METHODS_WITH_BODY -> null
+          else ->
+            (request.body ?: "").toByteArray()
+              .toRequestBody(request.content_type.ifBlank { null }?.toMediaTypeOrNull())
+        }
+
+      val httpRequest =
+        Request
+          .Builder()
+          .url(url)
+          .method(method, body)
+          .header("User-Agent", USER_AGENT)
+          .apply { request.headers.forEach { (name, value) -> header(name, value) } }
+          .build()
+
+      val client =
+        SharedHttpClient.derive {
+          connectTimeout(timeoutSec.toLong(), TimeUnit.SECONDS)
+          readTimeout(timeoutSec.toLong(), TimeUnit.SECONDS)
+          callTimeout(timeoutSec.toLong(), TimeUnit.SECONDS)
+        }
+
       client.newCall(httpRequest).awaitResponse().use { response ->
         // Buffer at most the cap so a hostile endpoint cannot stream an unbounded body into memory.
         val source = response.body.source()

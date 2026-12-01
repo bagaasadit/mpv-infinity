@@ -48,15 +48,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew assembleStandardPreview --stacktrace --no-daemon --max-workers=2
-          ./gradlew assembleFongmiPreview --stacktrace --no-daemon --max-workers=2
-          ./gradlew assembleNoVulkanPreview --stacktrace --no-daemon --max-workers=2
+          ./gradlew assembleStandardPreview -PtargetAbi=arm64-v8a,armeabi-v7a,x86,x86_64 --stacktrace --no-daemon --max-workers=2
+          ./gradlew assembleFongmiPreview -PtargetAbi=arm64-v8a,armeabi-v7a,x86,x86_64 --stacktrace --no-daemon --max-workers=2
+          ./gradlew assembleNoVulkanPreview -PtargetAbi=arm64-v8a,armeabi-v7a,x86,x86_64 --stacktrace --no-daemon --max-workers=2
 
       - name: Sign and verify preview APKs
         shell: bash
         run: |
           set -euo pipefail
-          apksigner="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          apksigner="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1)"
 
           if [[ -z "${{ secrets.SIGNING_KEYSTORE }}" || -z "${{ secrets.SIGNING_KEY_ALIAS }}" || -z "${{ secrets.SIGNING_STORE_PASSWORD }}" || -z "${{ secrets.KEY_PASSWORD }}" ]]; then
             echo "Tagged preview releases require all signing secrets."

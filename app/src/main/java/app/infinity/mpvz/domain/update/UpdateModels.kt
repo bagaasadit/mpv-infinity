@@ -56,4 +56,5 @@ data class Asset(
   @SerialName("name") val name: String,
   @SerialName("size") val size: Long,
   @SerialName("content_type") val contentType: String,
+  @SerialName("sha256") val sha256: String? = null,
 )

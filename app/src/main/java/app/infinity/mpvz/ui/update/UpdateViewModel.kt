@@ -12,6 +12,10 @@ package app.infinity.mpvz.ui.update
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.util.Log
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -41,6 +45,7 @@ class UpdateViewModel(
   private val _isDownloading = MutableStateFlow(false)
   val isDownloading: StateFlow<Boolean> = _isDownloading.asStateFlow()
   private var updateCheckJob: Job? = null
+  private var downloadJob: Job? = null
 
   private val prefs = application.getSharedPreferences("mpvzero_prefs", Context.MODE_PRIVATE)
   private val _isAutoUpdateEnabled =
@@ -172,21 +177,27 @@ class UpdateViewModel(
     if (!BuildConfig.ENABLE_UPDATE_FEATURE) {
       return
     }
+    if (downloadJob?.isActive == true) return
 
-    viewModelScope.launch {
-      _isDownloading.value = true
-      try {
-        updateManager.downloadUpdate(release).collect { progress ->
-          _downloadProgress.value = progress
+    downloadJob =
+      viewModelScope.launch {
+        _isDownloading.value = true
+        _downloadProgress.value = 0f
+        try {
+          updateManager.downloadUpdate(release).collect { progress ->
+            _downloadProgress.value = progress
+          }
+          _isDownloading.value = false
+          _updateState.value = UpdateState.ReadyToInstall(release)
+        } catch (cancellation: CancellationException) {
+          _isDownloading.value = false
+          throw cancellation
+        } catch (e: Exception) {
+          Log.e("UpdateViewModel", "Failed to download update", e)
+          _isDownloading.value = false
+          _updateState.value = UpdateState.Error
         }
-        _isDownloading.value = false
-        _updateState.value = UpdateState.ReadyToInstall(release)
-      } catch (e: Exception) {
-        e.printStackTrace()
-        _isDownloading.value = false
-        _updateState.value = UpdateState.Error
       }
-    }
   }
 
   fun installUpdate(release: Release) {
@@ -195,8 +206,21 @@ class UpdateViewModel(
       return
     }
 
-    val file = updateManager.getApkFile(release) ?: return
     val context = getApplication<Application>()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+      val settingsIntent =
+        Intent(
+          Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+          Uri.parse("package:${context.packageName}"),
+        ).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+      runCatching { context.startActivity(settingsIntent) }
+        .onFailure { error -> Log.e("UpdateViewModel", "Unable to open unknown sources settings", error) }
+      return
+    }
+
+    val file = updateManager.getApkFile(release) ?: return
     val uri =
       FileProvider.getUriForFile(
         context,
@@ -209,10 +233,17 @@ class UpdateViewModel(
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       }
-    context.startActivity(intent)
+    runCatching { context.startActivity(intent) }
+      .onFailure { error ->
+        Log.e("UpdateViewModel", "Failed to launch APK installer", error)
+        _updateState.value = UpdateState.Error
+      }
   }
 
   fun dismiss() {
+    downloadJob?.cancel()
+    downloadJob = null
+    _isDownloading.value = false
     // Clean up downloaded APK when user dismisses the dialog
     updateManager.clearCache()
     _updateState.value = UpdateState.Idle

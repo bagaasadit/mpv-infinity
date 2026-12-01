@@ -19,6 +19,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -753,5 +755,233 @@ class OffHeapReadAheadBufferTest {
       filled += n
     }
     return filled
+  }
+
+  @Test
+  fun twoConcurrentSessionsCompleteUnderSingleSharedBudget() {
+    val payloadA = deterministicPayload(16 * 1024)
+    val payloadB = ByteArray(16 * 1024) { i -> ((i * 17 + 9) and 0xFF).toByte() }
+    val allocator = TrackingSlabAllocator()
+    val opener = HttpStreamOpener { targetUrl, _, offset ->
+      val payload = if (targetUrl.endsWith("/a.mkv")) payloadA else payloadB
+      ScriptedConnection(
+        payload = payload,
+        rangeStart = offset,
+        resolvedUrl = targetUrl,
+        chunkSizeLimit = 512,
+      )
+    }
+    val config = OffHeapStreamConfig(
+      capacityBytes = 4 * 1024L,
+      slabSizeBytes = 1024,
+      backWindowBytes = 1024L,
+      minGuaranteedForwardBytes = 1024L,
+      reconnectBaseDelayMs = 1L,
+    )
+    val manager = OffHeapStreamSessionManager(
+      config = config,
+      opener = opener,
+      slabAllocator = allocator,
+      memoryGuard = SystemMemoryGuard { true },
+      maxConcurrentSessions = 2,
+    )
+
+    try {
+      val sessionA = manager.getOrCreateSession("https://cdn.example/a.mkv")
+      val attachA = sessionA.seekAndAttach(0L, emptyMap())
+      waitUntil(timeoutMs = 5_000L) { manager.allocatedOffHeapBytes() == 4 * 1024L }
+
+      val sessionB = manager.getOrCreateSession("https://cdn.example/b.mkv")
+      val attachB = sessionB.seekAndAttach(0L, emptyMap())
+      waitUntil(timeoutMs = 5_000L) { sessionB.bufferedAheadBytes() >= 1024L }
+
+      val done = CountDownLatch(2)
+      val outARef = AtomicReference<ByteArray>()
+      val outBRef = AtomicReference<ByteArray>()
+      val errRef = AtomicReference<Throwable>()
+
+      thread(isDaemon = true) {
+        try {
+          outARef.set(readAllFromSession(sessionA, attachA.seekEpoch, 0L))
+        } catch (t: Throwable) {
+          errRef.compareAndSet(null, t)
+        } finally {
+          done.countDown()
+        }
+      }
+      thread(isDaemon = true) {
+        try {
+          outBRef.set(readAllFromSession(sessionB, attachB.seekEpoch, 0L))
+        } catch (t: Throwable) {
+          errRef.compareAndSet(null, t)
+        } finally {
+          done.countDown()
+        }
+      }
+
+      assertTrue("Concurrent sessions timed out under shared budget", done.await(10, TimeUnit.SECONDS))
+      errRef.get()?.let { throw it }
+      assertArrayEquals(payloadA, outARef.get())
+      assertArrayEquals(payloadB, outBRef.get())
+      assertTrue(
+        "Allocated off-heap bytes (${manager.allocatedOffHeapBytes()}) exceeded capacity",
+        manager.allocatedOffHeapBytes() <= 4 * 1024L,
+      )
+    } finally {
+      manager.releaseAll()
+    }
+    assertEquals(0, allocator.openSlabCount.get())
+  }
+
+  @Test
+  fun sustainedLowMemoryGuardStillCompletesStreamWithoutDeadlock() {
+    val payload = deterministicPayload(8 * 1024)
+    val allocator = TrackingSlabAllocator()
+    val opener = HttpStreamOpener { _, _, offset ->
+      ScriptedConnection(payload = payload, rangeStart = offset, chunkSizeLimit = 512)
+    }
+    val config = OffHeapStreamConfig(
+      capacityBytes = 4096L,
+      slabSizeBytes = 1024,
+      backWindowBytes = 1024L,
+      minGuaranteedForwardBytes = 1024L,
+      reconnectBaseDelayMs = 1L,
+    )
+    val session = OffHeapStreamSession(
+      url = "https://cdn.example/sustained-lowram.mkv",
+      config = config,
+      opener = opener,
+      slabAllocator = allocator,
+      memoryGuard = SystemMemoryGuard { false },
+    )
+
+    try {
+      val attach = session.seekAndAttach(0L, emptyMap())
+      waitUntil { session.bufferedAheadBytes() >= 1024L }
+      assertEquals(1, allocator.openSlabCount.get())
+
+      val actual = readAllFromSession(session, attach.seekEpoch, 0L)
+      assertArrayEquals(payload, actual)
+      assertEquals(1, allocator.totalAllocations.get())
+      assertEquals(1, allocator.openSlabCount.get())
+    } finally {
+      session.release()
+    }
+    assertEquals(0, allocator.openSlabCount.get())
+  }
+
+  @Test
+  fun crossOriginReconnectStripsSensitiveAuthHeaders() {
+    val headers = mapOf(
+      "Authorization" to "Bearer secret-token",
+      "Proxy-Authorization" to "Basic proxy-creds",
+      "Cookie" to "session=secret",
+      "User-Agent" to "mpvZero-Test/1.0",
+      "X-Custom" to "keep-me",
+    )
+
+    val sameOrigin = OffHeapStreamSession.headersForReconnectUrl(
+      originUrl = "https://cdn.example/video/a.mkv",
+      targetUrl = "https://cdn.example/video/b.mkv",
+      headers = headers,
+    )
+    assertEquals(headers, sameOrigin)
+
+    val differentHost = OffHeapStreamSession.headersForReconnectUrl(
+      originUrl = "https://cdn.example/video/a.mkv",
+      targetUrl = "https://mirror.other/video/b.mkv",
+      headers = headers,
+    )
+    assertFalse(differentHost.containsKey("Authorization"))
+    assertFalse(differentHost.containsKey("Proxy-Authorization"))
+    assertFalse(differentHost.containsKey("Cookie"))
+    assertEquals("mpvZero-Test/1.0", differentHost["User-Agent"])
+    assertEquals("keep-me", differentHost["X-Custom"])
+
+    val schemeDowngrade = OffHeapStreamSession.headersForReconnectUrl(
+      originUrl = "https://cdn.example/video/a.mkv",
+      targetUrl = "http://cdn.example/video/b.mkv",
+      headers = headers,
+    )
+    assertFalse(schemeDowngrade.containsKey("Authorization"))
+    assertFalse(schemeDowngrade.containsKey("Proxy-Authorization"))
+    assertFalse(schemeDowngrade.containsKey("Cookie"))
+    assertEquals("mpvZero-Test/1.0", schemeDowngrade["User-Agent"])
+  }
+
+  @Test
+  fun supersededSeekAndAttachClosesStaleConnection() {
+    val payload = deterministicPayload(8 * 1024)
+    val allocator = TrackingSlabAllocator()
+    val firstOpenEntered = CountDownLatch(1)
+    val releaseFirstOpen = CountDownLatch(1)
+    val firstFinished = CountDownLatch(1)
+    val firstAborted = AtomicBoolean(false)
+    val firstClosed = AtomicBoolean(false)
+    val firstError = AtomicReference<Throwable>()
+
+    val opener = HttpStreamOpener { _, _, offset ->
+      if (offset == 0L) {
+        firstOpenEntered.countDown()
+        assertTrue(releaseFirstOpen.await(5, TimeUnit.SECONDS))
+        val delegate = ScriptedConnection(payload = payload, rangeStart = 0L)
+        object : HttpStreamConnection by delegate {
+          override fun abort() {
+            firstAborted.set(true)
+            delegate.abort()
+          }
+
+          override fun close() {
+            firstClosed.set(true)
+            delegate.close()
+          }
+        }
+      } else {
+        ScriptedConnection(payload = payload, rangeStart = offset)
+      }
+    }
+
+    val config = OffHeapStreamConfig(
+      capacityBytes = 8 * 1024L,
+      slabSizeBytes = 1024,
+      backWindowBytes = 1024L,
+      minGuaranteedForwardBytes = 1024L,
+      reconnectBaseDelayMs = 1L,
+    )
+    val session = OffHeapStreamSession(
+      url = "https://cdn.example/superseded.mkv",
+      config = config,
+      opener = opener,
+      slabAllocator = allocator,
+      memoryGuard = SystemMemoryGuard { true },
+    )
+
+    try {
+      thread(isDaemon = true) {
+        try {
+          session.seekAndAttach(0L, emptyMap())
+        } catch (t: Throwable) {
+          firstError.set(t)
+        } finally {
+          firstFinished.countDown()
+        }
+      }
+
+      assertTrue("First seek did not enter opener", firstOpenEntered.await(5, TimeUnit.SECONDS))
+      val attach2 = session.seekAndAttach(4096L, emptyMap())
+      releaseFirstOpen.countDown()
+      assertTrue("Superseded seek did not exit", firstFinished.await(5, TimeUnit.SECONDS))
+
+      assertTrue("Superseded seek should throw IOException", firstError.get() is IOException)
+      assertTrue("Stale connection should be aborted", firstAborted.get())
+      assertTrue("Stale connection should be closed", firstClosed.get())
+
+      val actual = readAllFromSession(session, attach2.seekEpoch, 4096L)
+      assertArrayEquals(payload.copyOfRange(4096, payload.size), actual)
+    } finally {
+      releaseFirstOpen.countDown()
+      session.release()
+    }
+    assertEquals(0, allocator.openSlabCount.get())
   }
 }

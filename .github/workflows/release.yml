@@ -73,19 +73,25 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
 
+      - name: Run unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew testStandardDebugUnitTest --stacktrace --no-daemon --max-workers=2
+
       - name: Build selected release APKs
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew assembleStandardRelease --stacktrace --no-daemon --max-workers=2
-          ./gradlew assembleFongmiRelease --stacktrace --no-daemon --max-workers=2
-          ./gradlew assembleNoVulkanRelease --stacktrace --no-daemon --max-workers=2
+          ./gradlew assembleStandardRelease -PtargetAbi=arm64-v8a,armeabi-v7a,x86,x86_64 --stacktrace --no-daemon --max-workers=2
+          ./gradlew assembleFongmiRelease -PtargetAbi=arm64-v8a,armeabi-v7a,x86,x86_64 --stacktrace --no-daemon --max-workers=2
+          ./gradlew assembleNoVulkanRelease -PtargetAbi=arm64-v8a,armeabi-v7a,x86,x86_64 --stacktrace --no-daemon --max-workers=2
 
       - name: Sign and verify release APKs
         shell: bash
         run: |
           set -euo pipefail
-          apksigner="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          apksigner="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1)"
 
           if [[ -z "${{ secrets.SIGNING_KEYSTORE }}" || -z "${{ secrets.SIGNING_KEY_ALIAS }}" || -z "${{ secrets.SIGNING_STORE_PASSWORD }}" || -z "${{ secrets.KEY_PASSWORD }}" ]]; then
             echo "Stable releases require all signing secrets."
@@ -218,7 +224,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release_tag.outputs.version_tag }}
-          name: Mpv ∞ ${{ steps.release_tag.outputs.version_tag }}
+          name: mpvZero ${{ steps.release_tag.outputs.version_tag }}
           target_commitish: ${{ github.sha }}
           body_path: release-notes.md
           generate_release_notes: false

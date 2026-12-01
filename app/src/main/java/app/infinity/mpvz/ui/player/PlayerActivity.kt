@@ -186,16 +186,26 @@ class PlayerActivity :
    * Binding for the player layout.
    */
   private val binding by lazy { PlayerLayoutBinding.inflate(layoutInflater) }
+  private var nativeEngineInitialized = false
   private val nativeEngine by lazy {
-    NativeMedia3Engine(this).also {
-      it.onEnded = { runOnUiThread { handleNativePlaybackEnded() } }
-      it.onError = { error -> runOnUiThread { handleNativePlaybackError(error) } }
+    nativeEngineInitialized = true
+    NativeMedia3Engine(this).also { engine ->
+      engine.onEnded = { runOnUiThread { handleNativePlaybackEnded() } }
+      engine.onError = { error -> runOnUiThread { handleNativePlaybackError(error) } }
+      engine.onAudioSessionIdChanged = { sessionId ->
+        runOnUiThread { viewModel.onNativeAudioSessionIdChanged(sessionId) }
+      }
+      val existingSessionId = engine.currentAudioSessionId
+      if (existingSessionId > 0) {
+        runOnUiThread { viewModel.onNativeAudioSessionIdChanged(existingSessionId) }
+      }
     }
   }
   val nativePlaybackSnapshot get() = nativeEngine.snapshot
   val nativePositionMs get() = nativeEngine.positionMs
   private var activeEngineMode = PlaybackEngineMode.MPV
   private var engineHandoffJob: Job? = null
+  private var awaitingNativeBackgroundHandoff = false
   private var manualEngineOverride: Pair<String, PlaybackEngineMode>? = null
   private var manualOrientationOverride = false
   private val engineSelectionRequests = MutableSharedFlow<PlaybackEngineMode>(extraBufferCapacity = 1)
@@ -2025,7 +2035,8 @@ class PlayerActivity :
     val ownsPlaybackSession = ownsPlaybackSession()
     val playbackWasInitialized = mpvInitialized
     val nativeWasActive =
-      activeEngineMode == PlaybackEngineMode.NATIVE &&
+      nativeEngineInitialized &&
+        activeEngineMode == PlaybackEngineMode.NATIVE &&
         (nativeEngine.currentPlayer.currentMediaItem != null ||
           nativeEngine.currentPlayer.isPlaying ||
           nativeEngine.snapshot.value.isReady)
@@ -2050,7 +2061,9 @@ class PlayerActivity :
         nativeEngine.setPlaying(false)
         nativeEngine.stop()
       }
-      nativeEngine.release()
+      if (nativeEngineInitialized) {
+        nativeEngine.release()
+      }
 
       if ((isUserFinishing || isFinishing) && !keepBackgroundPlaybackAlive) {
         if (serviceBound) {
@@ -5668,7 +5681,16 @@ class PlayerActivity :
       !isCurrentMediaKnownAudio()
     ) {
       if (isNativeEngineActive() || activeEngineMode == PlaybackEngineMode.NATIVE) {
-        nativeEngine.seekTo(state.lastPosition.toLong() * 1000L)
+        val targetPositionMs = state.lastPosition.toLong() * 1000L
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+          nativeEngine.seekTo(targetPositionMs)
+        } else {
+          runOnUiThread {
+            if (!isFinishing && !isDestroyed && isNativeEngineActive()) {
+              nativeEngine.seekTo(targetPositionMs)
+            }
+          }
+        }
       } else {
         PlaybackSession.setPropertyInt("time-pos", state.lastPosition)
       }
@@ -7317,6 +7339,16 @@ class PlayerActivity :
       // Activity resumes with a stale native surface or no playable session.
       val nativePositionMs = nativeEngine.currentPlayer.currentPosition.coerceAtLeast(0L)
       val nativeWasPlaying = nativeEngine.currentPlayer.isPlaying
+      val handoffId = activeSaveMediaIdentifier.ifBlank { mediaIdentifier }
+      if (handoffId.isNotBlank()) {
+        manualEngineOverride = handoffId to PlaybackEngineMode.MPV
+      }
+      val handoffOverride =
+        PlaybackPositionRestoreOverride(
+          positionSeconds = nativePositionMs / 1000.0,
+          paused = !nativeWasPlaying,
+        )
+      awaitingNativeBackgroundHandoff = true
       nativeEngine.setPlaying(false)
       activeEngineMode = PlaybackEngineMode.MPV
       viewModel.setNativeEngineActive(false)
@@ -7327,18 +7359,43 @@ class PlayerActivity :
       binding.player.visibility = View.VISIBLE
       val setupError = ensureMpvInitialized()
       if (setupError != null) {
+        awaitingNativeBackgroundHandoff = false
         Log.e(TAG, "Unable to initialize MPV for Native background handoff: $setupError")
         return false
       }
       if (mpvInitialized) {
-        loadPlaylistItem(playlistIndex.coerceAtLeast(0))
-        lifecycleScope.launch {
-          delay(350L)
-          if (ownsPlaybackSession() && mpvInitialized) {
-            PlaybackSession.setPropertyDouble("time-pos", nativePositionMs / 1000.0)
-            PlaybackSession.setPropertyBoolean("pause", !nativeWasPlaying)
+        val queueItem = PlaybackSession.queue.value.currentItem
+        val handoffIndex = PlaybackSession.queue.value.currentIndex.takeIf { it in playlist.indices }
+        if (handoffIndex != null) {
+          loadPlaylistItemInternal(
+            index = handoffIndex,
+            saveCurrentPlaybackState = false,
+            positionRestoreOverride = handoffOverride,
+          )
+        } else {
+          val handoffPlayableUri =
+            currentPlayableUri?.takeIf { it.isNotBlank() }
+              ?: queueItem?.playableUri?.takeIf { it.isNotBlank() }
+              ?: getPlayableUri(intent)
+          val handoffOriginalUri =
+            queueItem?.originalUri?.takeIf { it.isNotBlank() }
+              ?: extractUriFromIntent(intent)?.toString()
+              ?: handoffPlayableUri
+          if (!handoffPlayableUri.isNullOrBlank()) {
+            currentPlayableUri = handoffPlayableUri
+            isReady = false
+            viewModel.onVideoLoadStarted()
+            startMediaLoad(
+              playableUri = handoffPlayableUri,
+              originalUri = handoffOriginalUri,
+              positionRestoreOverride = handoffOverride,
+            )
+          } else {
+            awaitingNativeBackgroundHandoff = false
           }
         }
+      } else {
+        awaitingNativeBackgroundHandoff = false
       }
     }
 
@@ -7595,13 +7652,19 @@ class PlayerActivity :
         repeat(30) {
           if (isFinishing || isDestroyed) return@launch
           val service = mediaPlaybackService
-          if (service != null && service.isForegroundReady()) {
+          val mpvHandoffReady =
+            !awaitingNativeBackgroundHandoff ||
+              (mediaLoadJob?.isActive != true &&
+                PlaybackSession.state.value.phase in setOf(PlaybackPhase.READY, PlaybackPhase.BACKGROUND))
+          if (service != null && service.isForegroundReady() && mpvHandoffReady) {
+            awaitingNativeBackgroundHandoff = false
             setActivityMediaSessionActive(false)
             if (pendingBackNavigationBackgroundTransition) finishIntoBackgroundPlayback()
             return@launch
           }
           delay(100)
         }
+        awaitingNativeBackgroundHandoff = false
 
         val failedBackgroundHandoff = pendingBackNavigationBackgroundTransition
         pendingBackNavigationBackgroundTransition = false

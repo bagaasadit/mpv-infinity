@@ -11,6 +11,7 @@ package app.infinity.mpvz.repository.wyzie
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import app.infinity.mpvz.network.awaitResponse
@@ -637,7 +638,9 @@ class WyzieSearchRepository(
         if (response.code == 400 && responseBodyString.contains("season and episode", ignoreCase = true)) {
           throw IOException("Please select both a Season and an Episode.")
         }
-        val errorMsg = "Search failed: HTTP ${response.code} for URL: $url | Body: $responseBodyString"
+        val safeUrl = url.replace(Regex("""([?&](?:api_?)?key=)[^&]*""", RegexOption.IGNORE_CASE), "$1REDACTED")
+        val safeBody = responseBodyString.take(256)
+        val errorMsg = "Search failed: HTTP ${response.code} for URL: $safeUrl | Body: $safeBody"
         Log.e("WyzieSearchRepository", errorMsg)
         throw IOException(errorMsg)
       }
@@ -806,45 +809,86 @@ class WyzieSearchRepository(
     }
   }
 
+  fun isAppDownloadedSubtitle(uri: Uri): Boolean {
+    if (uri.scheme == "content") {
+      val saveFolderUri = preferences.subtitleSaveFolder.get().takeIf { it.isNotBlank() } ?: return false
+      val root = resolveSubtitleStorageDirectory(context, saveFolderUri) ?: return false
+      if (uri.authority != root.uri.authority) return false
+      val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return false
+      val rootDocId = runCatching { DocumentsContract.getDocumentId(root.uri) }.getOrNull() ?: return false
+      return docId.startsWith("$rootDocId/") ||
+        docId.substringBeforeLast('/', "") == rootDocId ||
+        (rootDocId.endsWith(':') && docId.startsWith(rootDocId) && docId.length > rootDocId.length && !docId.removePrefix(rootDocId).contains(':'))
+    }
+    val extDir = context.getExternalFilesDir(null) ?: return false
+    val internalRoot = runCatching { File(extDir, "Movies").canonicalFile }.getOrNull() ?: return false
+    val target = runCatching { File(uri.path ?: uri.toString()).canonicalFile }.getOrNull() ?: return false
+    return target.path.startsWith(internalRoot.path + File.separator)
+  }
+
   suspend fun deleteSubtitleFile(uri: Uri): Boolean =
     withContext(Dispatchers.IO) {
       try {
-        val file =
-          if (uri.scheme ==
-            "content"
-          ) {
-            DocumentFile.fromSingleUri(context, uri)
-          } else {
-            DocumentFile.fromFile(
-              File(
-                uri.path ?: uri.toString(),
-              ),
-            )
+        if (!isAppDownloadedSubtitle(uri)) return@withContext false
+
+        if (uri.scheme == "content") {
+          val saveFolderUri = preferences.subtitleSaveFolder.get().takeIf { it.isNotBlank() }
+          val root = saveFolderUri?.let { resolveSubtitleStorageDirectory(context, it) }
+          val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+          val rootDocId = root?.uri?.let { runCatching { DocumentsContract.getDocumentId(it) }.getOrNull() }
+          val relativePath =
+            if (docId != null && rootDocId != null) {
+              when {
+                docId.startsWith("$rootDocId/") -> docId.removePrefix("$rootDocId/")
+                rootDocId.endsWith(':') && docId.startsWith(rootDocId) -> docId.removePrefix(rootDocId)
+                else -> null
+              }
+            } else {
+              null
+            }
+          val subFolderName =
+            relativePath
+              ?.takeIf { '/' in it }
+              ?.substringBefore('/')
+              ?.takeIf { it.isNotBlank() }
+
+          val file = DocumentFile.fromSingleUri(context, uri)
+          if (file == null || !file.exists()) return@withContext false
+          val deleted = file.delete()
+          if (deleted && root != null && subFolderName != null) {
+            runCatching {
+              root.findFile(subFolderName)
+                ?.takeIf { it.isDirectory && it.listFiles().isEmpty() }
+                ?.delete()
+            }
           }
-        if (file == null || !file.exists()) return@withContext false
-        val deleted = file.delete()
-        if (deleted) {
-          preferences.subtitleSaveFolder.get().takeIf { it.isNotBlank() }?.let {
-            cleanupEmptyFolders(
-              Uri.parse(it),
-            )
+          deleted
+        } else {
+          val extDir = context.getExternalFilesDir(null) ?: return@withContext false
+          val internalRoot = File(extDir, "Movies").canonicalFile
+          val targetFile = File(uri.path ?: uri.toString())
+          val parentDir = targetFile.parentFile
+          val docFile = DocumentFile.fromFile(targetFile)
+          if (!docFile.exists()) return@withContext false
+          val deleted = docFile.delete()
+          if (deleted && parentDir != null) {
+            val parentCanonical = runCatching { parentDir.canonicalFile }.getOrNull()
+            if (parentCanonical != null &&
+              parentCanonical != internalRoot &&
+              parentCanonical.path.startsWith(internalRoot.path + File.separator) &&
+              parentDir.isDirectory &&
+              parentDir.list()?.isEmpty() == true
+            ) {
+              parentDir.delete()
+            }
           }
+          deleted
         }
-        deleted
       } catch (e: Exception) {
         Log.e("WyzieSearchRepository", "Delete failed", e)
         false
       }
     }
-
-  private fun cleanupEmptyFolders(saveFolderUri: Uri) {
-    try {
-      val root = resolveSubtitleStorageDirectory(context, saveFolderUri.toString()) ?: return
-      root.listFiles().forEach { if (it.isDirectory && it.listFiles().isEmpty()) it.delete() }
-    } catch (e: Exception) {
-      Log.e("WyzieSearchRepository", "Cleanup failed", e)
-    }
-  }
 }
 
 private fun WyzieSubtitle.toOnlineSubtitle(): OnlineSubtitle =

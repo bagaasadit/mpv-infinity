@@ -124,6 +124,7 @@ object PlaybackSession : MPVLib.EventObserver {
     val generation: Long,
   )
 
+  private val coreLifecycleLock = ReentrantLock()
   private val nativeLock = ReentrantLock(true)
   private val observers = CopyOnWriteArraySet<MPVLib.EventObserver>()
   private val _state = MutableStateFlow(PlaybackSessionState())
@@ -138,6 +139,8 @@ object PlaybackSession : MPVLib.EventObserver {
 
   @Volatile
   private var initialized = false
+  @Volatile
+  private var destroying = false
   private var nativeCoreReady = false
   private var applicationContext: Context? = null
   private var desiredVideoOutput = "gpu"
@@ -189,85 +192,110 @@ object PlaybackSession : MPVLib.EventObserver {
     observeProperties: () -> Unit,
   ): Result<Boolean> =
     runCatching {
-      nativeLock.withLock {
-        if (initialized && activeCoreConfigurationKey == coreConfigurationKey) {
+      coreLifecycleLock.withLock {
+        val (alreadyMatching, shouldDestroyExisting) =
+          nativeLock.withLock {
+            if (initialized && activeCoreConfigurationKey == coreConfigurationKey) {
+              true to false
+            } else {
+              false to initialized
+            }
+          }
+        if (alreadyMatching) {
           return@withLock false
         }
-        if (initialized) {
+        if (shouldDestroyExisting) {
           Log.i(TAG, "Playback core configuration changed; recreating the libmpv core")
-          destroyLocked()
+          destroyCoreUnderLifecycleLock()
         }
 
-        applicationContext = context.applicationContext
-        nativeCoreReady = false
-        observedProperties.clear()
-        suspendedVideoTrack = null
-        deferredVideoSelectionGeneration = null
-        pendingStopClearQueue = false
-        desiredPaused = true
-        loadedGeneration = 0L
-        defaultUserAgent = null
-        pendingPositionRestoreGeneration = 0L
-        pendingPositionRestoreOverride = null
-        initialPositionGeneration = 0L
-        clearSeekAudioGuardLocked(restoreMute = false)
-        clearPlaybackTransitionAudioGuardLocked(restoreMute = false)
-        mutedForTeardown = false
-        resetAmbientShaderTrackingLocked()
-        updateState { it.copy(phase = PlaybackPhase.INITIALIZING, error = null) }
-        try {
-          MPVLib.create(context.applicationContext)
-          MPVLib.setOptionString("config", "yes")
-          MPVLib.setOptionString("config-dir", configDir)
-          MPVLib.setOptionString("gpu-shader-cache-dir", cacheDir)
-          MPVLib.setOptionString("icc-cache-dir", cacheDir)
-          // Keep app defaults before initialization. libmpv then parses the native mpv.conf once
-          // during init, preserving its profiles, includes and quoting without runtime replay.
-          initOptions()
-          MPVLib.init()
-          // Runtime properties do not exist between MPVLib.create() and MPVLib.init(). Keep option
-          // writes available in that window, but permit property reads only from this point on.
-          nativeCoreReady = true
-          // Preserve the effective default after mpv.conf has been parsed. Per-media request
-          // headers may temporarily override it, but must not leak into the next item.
-          defaultUserAgent = MPVLib.getPropertyString("user-agent")
-          postInitOptions()
-          MPVLib.setOptionString("force-window", "no")
-          MPVLib.setOptionString("idle", "yes")
-          MPVLib.addObserver(this)
-          reobserveTrackedProperties()
-          observeProperties()
-          initialized = true
-          activeCoreConfigurationKey = coreConfigurationKey
-          updateState { it.copy(phase = PlaybackPhase.IDLE, paused = true, error = null) }
-          true
-        } catch (error: Throwable) {
-          runCatching { MPVLib.removeObserver(this) }
-          runCatching { MPVLib.destroy() }
-          initialized = false
-          nativeCoreReady = false
-          activeCoreConfigurationKey = null
-          suspendedVideoTrack = null
-          deferredVideoSelectionGeneration = null
-          pendingStopClearQueue = false
-          desiredPaused = true
-          loadedGeneration = 0L
-          defaultUserAgent = null
-          pendingPositionRestoreGeneration = 0L
-          pendingPositionRestoreOverride = null
-          initialPositionGeneration = 0L
-          clearSeekAudioGuardLocked(restoreMute = false)
-          clearPlaybackTransitionAudioGuardLocked(restoreMute = false)
-          mutedForTeardown = false
-          resetAmbientShaderTrackingLocked()
-          updateState {
-            it.copy(
-              phase = PlaybackPhase.ERROR,
-              error = error.message ?: error.javaClass.simpleName,
-            )
+        var destroyOnFailure = false
+        val failureError: Throwable? =
+          nativeLock.withLock {
+            destroying = false
+            applicationContext = context.applicationContext
+            nativeCoreReady = false
+            observedProperties.clear()
+            suspendedVideoTrack = null
+            deferredVideoSelectionGeneration = null
+            pendingStopClearQueue = false
+            desiredPaused = true
+            loadedGeneration = 0L
+            defaultUserAgent = null
+            pendingPositionRestoreGeneration = 0L
+            pendingPositionRestoreOverride = null
+            initialPositionGeneration = 0L
+            clearSeekAudioGuardLocked(restoreMute = false)
+            clearPlaybackTransitionAudioGuardLocked(restoreMute = false)
+            mutedForTeardown = false
+            resetAmbientShaderTrackingLocked()
+            updateState { it.copy(phase = PlaybackPhase.INITIALIZING, error = null) }
+            try {
+              MPVLib.create(context.applicationContext)
+              MPVLib.setOptionString("config", "yes")
+              MPVLib.setOptionString("config-dir", configDir)
+              MPVLib.setOptionString("gpu-shader-cache-dir", cacheDir)
+              MPVLib.setOptionString("icc-cache-dir", cacheDir)
+              // Keep app defaults before initialization. libmpv then parses the native mpv.conf once
+              // during init, preserving its profiles, includes and quoting without runtime replay.
+              initOptions()
+              MPVLib.init()
+              // Runtime properties do not exist between MPVLib.create() and MPVLib.init(). Keep option
+              // writes available in that window, but permit property reads only from this point on.
+              nativeCoreReady = true
+              // Preserve the effective default after mpv.conf has been parsed. Per-media request
+              // headers may temporarily override it, but must not leak into the next item.
+              defaultUserAgent = MPVLib.getPropertyString("user-agent")
+              postInitOptions()
+              MPVLib.setOptionString("force-window", "no")
+              MPVLib.setOptionString("idle", "yes")
+              MPVLib.addObserver(this)
+              reobserveTrackedProperties()
+              observeProperties()
+              initialized = true
+              activeCoreConfigurationKey = coreConfigurationKey
+              updateState { it.copy(phase = PlaybackPhase.IDLE, paused = true, error = null) }
+              null
+            } catch (error: Throwable) {
+              destroying = true
+              destroyOnFailure = true
+              runCatching { MPVLib.removeObserver(this) }
+              initialized = false
+              nativeCoreReady = false
+              activeCoreConfigurationKey = null
+              suspendedVideoTrack = null
+              deferredVideoSelectionGeneration = null
+              pendingStopClearQueue = false
+              desiredPaused = true
+              loadedGeneration = 0L
+              defaultUserAgent = null
+              pendingPositionRestoreGeneration = 0L
+              pendingPositionRestoreOverride = null
+              initialPositionGeneration = 0L
+              clearSeekAudioGuardLocked(restoreMute = false)
+              clearPlaybackTransitionAudioGuardLocked(restoreMute = false)
+              mutedForTeardown = false
+              resetAmbientShaderTrackingLocked()
+              error
+            }
           }
-          throw error
+
+        if (destroyOnFailure) {
+          // Always terminate native libmpv outside nativeLock so event_thread cannot deadlock
+          // during pthread_join while awaiting nativeLock.
+          runCatching { MPVLib.destroy() }
+          nativeLock.withLock {
+            destroying = false
+            updateState {
+              it.copy(
+                phase = PlaybackPhase.ERROR,
+                error = failureError?.message ?: failureError?.javaClass?.simpleName,
+              )
+            }
+          }
+          throw failureError!!
         }
+        true
       }
     }
 
@@ -393,6 +421,7 @@ object PlaybackSession : MPVLib.EventObserver {
       // Stop/quit must silence the native audio output before its decoder/output queues are torn
       // down. Restoring a seek guard's mute state before stop previously let a short buffered tail
       // escape after the Activity had already disappeared.
+      val prevActiveGeneration = _state.value.activeGeneration
       beginPlaybackTransitionAudioGuardLocked(canRestore = false)
       clearSeekAudioGuardLocked(restoreMute = false)
       runCatching { MPVLib.setPropertyBoolean("pause", true) }
@@ -409,7 +438,13 @@ object PlaybackSession : MPVLib.EventObserver {
       propBoolean.emit("pause", true)
       clearTimelinePropertiesLocked()
 
-      if (previousPhase !in setOf(PlaybackPhase.LOADING, PlaybackPhase.READY, PlaybackPhase.BACKGROUND)) {
+      val alreadyIdle = runCatching { MPVLib.getPropertyBoolean("idle-active") == true }.getOrDefault(false)
+      if (previousPhase !in setOf(PlaybackPhase.LOADING, PlaybackPhase.READY, PlaybackPhase.BACKGROUND) ||
+        (alreadyIdle && prevActiveGeneration == 0L)
+      ) {
+        if (previousPhase == PlaybackPhase.LOADING) {
+          runCatching { MPVLib.command("stop") }
+        }
         finalizeStopLocked()
       } else {
         runCatching { MPVLib.command("stop") }
@@ -423,9 +458,19 @@ object PlaybackSession : MPVLib.EventObserver {
 
   suspend fun awaitStopCompletion(timeoutMillis: Long = 3_000L): Boolean {
     if (_state.value.phase != PlaybackPhase.STOPPING) return true
-    return withTimeoutOrNull(timeoutMillis) {
-      state.first { it.phase != PlaybackPhase.STOPPING }
-    } != null
+    val completed =
+      withTimeoutOrNull(timeoutMillis) {
+        state.first { it.phase != PlaybackPhase.STOPPING }
+      } != null
+    if (!completed) {
+      nativeLock.withLock {
+        if (_state.value.phase == PlaybackPhase.STOPPING) {
+          Log.w(TAG, "Timed out waiting for MPV_EVENT_END_FILE after stop; forcing IDLE recovery")
+          finalizeStopLocked()
+        }
+      }
+    }
+    return true
   }
 
   private fun finalizeStopLocked() {
@@ -450,9 +495,8 @@ object PlaybackSession : MPVLib.EventObserver {
     * initialization reset. Normal Activity launches reuse the process-wide core.
    */
   fun destroy() {
-    nativeLock.withLock {
-      if (!initialized) return
-      destroyLocked()
+    coreLifecycleLock.withLock {
+      destroyCoreUnderLifecycleLock()
     }
   }
 
@@ -476,35 +520,51 @@ object PlaybackSession : MPVLib.EventObserver {
     }
   }
 
-  private fun destroyLocked() {
-    updateState { it.copy(phase = PlaybackPhase.STOPPING) }
-    desiredPaused = true
-    loadedGeneration = 0L
-    defaultUserAgent = null
-    pendingPositionRestoreGeneration = 0L
-    pendingPositionRestoreOverride = null
-    initialPositionGeneration = 0L
-    suspendedVideoTrack = null
-    deferredVideoSelectionGeneration = null
-    pendingStopClearQueue = false
-    clearSeekAudioGuardLocked(restoreMute = false)
-    clearPlaybackTransitionAudioGuardLocked(restoreMute = false)
-    runCatching { MPVLib.setPropertyBoolean("mute", true) }
-    runCatching { MPVLib.setPropertyBoolean("pause", true) }
-    runCatching { MPVLib.setPropertyString("vo", "null") }
-    runCatching { MPVLib.detachSurface() }
-    attachedSurfaceOwner = null
-    runCatching { MPVLib.removeObserver(this) }
+  private fun destroyCoreUnderLifecycleLock() {
+    val shouldDestroy =
+      nativeLock.withLock {
+        if (!initialized) return@withLock false
+        destroying = true
+        updateState { it.copy(phase = PlaybackPhase.STOPPING) }
+        desiredPaused = true
+        loadedGeneration = 0L
+        defaultUserAgent = null
+        pendingPositionRestoreGeneration = 0L
+        pendingPositionRestoreOverride = null
+        initialPositionGeneration = 0L
+        suspendedVideoTrack = null
+        deferredVideoSelectionGeneration = null
+        pendingStopClearQueue = false
+        seekAudioGuardHandler.removeCallbacksAndMessages(null)
+        playbackTransitionAudioGuardHandler.removeCallbacksAndMessages(null)
+        clearSeekAudioGuardLocked(restoreMute = false)
+        clearPlaybackTransitionAudioGuardLocked(restoreMute = false)
+        runCatching { MPVLib.setPropertyBoolean("mute", true) }
+        runCatching { MPVLib.setPropertyBoolean("pause", true) }
+        runCatching { MPVLib.setPropertyString("vo", "null") }
+        runCatching { MPVLib.detachSurface() }
+        attachedSurfaceOwner = null
+        runCatching { MPVLib.removeObserver(this) }
+        observers.clear()
+        observedProperties.clear()
+        resetAmbientShaderTrackingLocked()
+        initialized = false
+        nativeCoreReady = false
+        activeCoreConfigurationKey = null
+        clearTimelinePropertiesLocked()
+        true
+      }
+    if (!shouldDestroy) return
+
+    // Call MPVLib.destroy() outside nativeLock because mpv_terminate_destroy joins event_thread,
+    // which may concurrently be trying to acquire nativeLock in event().
     runCatching { MPVLib.destroy() }
       .onFailure { error -> Log.e(TAG, "Failed to destroy libmpv", error) }
-    observers.clear()
-    observedProperties.clear()
-    resetAmbientShaderTrackingLocked()
-    initialized = false
-    nativeCoreReady = false
-    activeCoreConfigurationKey = null
-    clearTimelinePropertiesLocked()
-    updateState { PlaybackSessionState(phase = PlaybackPhase.UNINITIALIZED) }
+
+    nativeLock.withLock {
+      destroying = false
+      updateState { PlaybackSessionState(phase = PlaybackPhase.UNINITIALIZED) }
+    }
   }
 
   fun replaceQueue(
@@ -653,7 +713,12 @@ object PlaybackSession : MPVLib.EventObserver {
     flattenEditions: Boolean = false,
   ): Long =
     withCore(default = -1L) {
-      if (_state.value.phase == PlaybackPhase.STOPPING) return@withCore -1L
+      if (_state.value.phase == PlaybackPhase.STOPPING) {
+        val alreadyIdle = runCatching { MPVLib.getPropertyBoolean("idle-active") == true }.getOrDefault(false)
+        if (!alreadyIdle) return@withCore -1L
+        Log.w(TAG, "Recovering stale STOPPING state in load() while libmpv is idle")
+        finalizeStopLocked()
+      }
       loadedPlaybackItem = null
       val resolvedItem = item ?: PlaybackItem.fromUri(playableUri)
       val videoSelection = resolvedItem.videoSelection(_state.value.surfaceAttached)
@@ -700,6 +765,7 @@ object PlaybackSession : MPVLib.EventObserver {
         it.copy(
           phase = PlaybackPhase.LOADING,
           generation = generation,
+          activeGeneration = 0L,
           paused = holdForPositionRestore || desiredPaused,
           currentItem = resolvedItem,
           error = null,
@@ -770,26 +836,37 @@ object PlaybackSession : MPVLib.EventObserver {
     }
 
   fun completePositionRestore(generation: Long) {
-    nativeLock.withLock {
-      if (pendingPositionRestoreGeneration != generation) return@withLock
-      pendingPositionRestoreGeneration = 0L
-      if (pendingPositionRestoreOverride?.first == generation) pendingPositionRestoreOverride = null
-      if (initialPositionGeneration == generation) initialPositionGeneration = 0L
-      val current = _state.value
-      if (current.generation != generation || loadedGeneration != generation || current.phase != PlaybackPhase.LOADING) {
-        return@withLock
+    val timelineNotifications =
+      nativeLock.withLock {
+        if (pendingPositionRestoreGeneration != generation) return
+        pendingPositionRestoreGeneration = 0L
+        if (pendingPositionRestoreOverride?.first == generation) pendingPositionRestoreOverride = null
+        if (initialPositionGeneration == generation) initialPositionGeneration = 0L
+        val current = _state.value
+        if (current.generation != generation || loadedGeneration != generation || current.phase != PlaybackPhase.LOADING) {
+          return
+        }
+
+        MPVLib.setPropertyBoolean("pause", desiredPaused)
+        updateState {
+          it.copy(
+            phase = if (it.phase == PlaybackPhase.BACKGROUND) PlaybackPhase.BACKGROUND else PlaybackPhase.READY,
+            paused = desiredPaused,
+            error = null,
+          )
+        }
+        val snapshot = emitTimelinePropertiesLocked()
+        propBoolean.emit("pause", desiredPaused)
+        snapshot
       }
 
-      MPVLib.setPropertyBoolean("pause", desiredPaused)
-      updateState {
-        it.copy(
-          phase = if (it.phase == PlaybackPhase.BACKGROUND) PlaybackPhase.BACKGROUND else PlaybackPhase.READY,
-          paused = desiredPaused,
-          error = null,
-        )
+    val snapshotObservers = observerSnapshot()
+    timelineNotifications.forEach { (property, value) ->
+      snapshotObservers.forEach { observer ->
+        runCatching {
+          if (value == null) observer.eventProperty(property) else observer.eventProperty(property, value)
+        }
       }
-      publishTimelinePropertiesLocked()
-      propBoolean.emit("pause", desiredPaused)
     }
   }
 
@@ -1018,6 +1095,7 @@ object PlaybackSession : MPVLib.EventObserver {
   }
 
   override fun eventProperty(property: String) {
+    if (destroying) return
     propBoolean.emit(property, null)
     propString.emit(property, null)
     propDouble.emit(property, null)
@@ -1032,6 +1110,7 @@ object PlaybackSession : MPVLib.EventObserver {
     property: String,
     value: Long,
   ) {
+    if (destroying) return
     if (shouldSuppressTimelineUpdate(property)) {
       propLong.emit(property, null)
       propInt.emit(property, null)
@@ -1046,6 +1125,7 @@ object PlaybackSession : MPVLib.EventObserver {
     property: String,
     value: Boolean,
   ) {
+    if (destroying) return
     val effectiveValue =
       if (property == "pause" && _state.value.phase == PlaybackPhase.LOADING) _state.value.paused else value
     if (property == "pause") updateState { it.copy(paused = effectiveValue) }
@@ -1057,6 +1137,7 @@ object PlaybackSession : MPVLib.EventObserver {
     property: String,
     value: String,
   ) {
+    if (destroying) return
     propString.emit(property, value)
     observerSnapshot().forEach { observer -> runCatching { observer.eventProperty(property, value) } }
   }
@@ -1065,6 +1146,7 @@ object PlaybackSession : MPVLib.EventObserver {
     property: String,
     value: Double,
   ) {
+    if (destroying) return
     if (shouldSuppressTimelineUpdate(property)) {
       propDouble.emit(property, null)
       propFloat.emit(property, null)
@@ -1079,6 +1161,7 @@ object PlaybackSession : MPVLib.EventObserver {
     property: String,
     value: MPVNode,
   ) {
+    if (destroying) return
     propNode.emit(property, value)
     observerSnapshot().forEach { observer -> runCatching { observer.eventProperty(property, value) } }
   }
@@ -1087,8 +1170,10 @@ object PlaybackSession : MPVLib.EventObserver {
     eventId: Int,
     data: MPVNode,
   ) {
+    if (destroying) return
     val shouldForward =
       nativeLock.withLock {
+        if (destroying || !initialized) return@withLock false
         when (eventId) {
           MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
             // loadfile 'replace' commands can coalesce inside one mpv dispatch batch, in which case
@@ -1105,6 +1190,9 @@ object PlaybackSession : MPVLib.EventObserver {
             if (current.phase == PlaybackPhase.STOPPING) {
               runCatching { MPVLib.command("stop") }
               return@withLock true
+            }
+            if (current.activeGeneration != current.generation) {
+              return@withLock false
             }
             loadedGeneration = current.generation
             loadedPlaybackItem = current.currentItem
@@ -1247,20 +1335,15 @@ object PlaybackSession : MPVLib.EventObserver {
     }
   }
 
-  private fun publishTimelinePropertiesLocked() {
-    TIMELINE_PROPERTIES.forEach { property ->
+  private fun emitTimelinePropertiesLocked(): List<Pair<String, Double?>> =
+    TIMELINE_PROPERTIES.map { property ->
       val value = MPVLib.getPropertyDouble(property)
       propInt.emit(property, value?.toInt())
       propLong.emit(property, value?.toLong())
       propDouble.emit(property, value)
       propFloat.emit(property, value?.toFloat())
-      observerSnapshot().forEach { observer ->
-        runCatching {
-          if (value == null) observer.eventProperty(property) else observer.eventProperty(property, value)
-        }
-      }
+      property to value
     }
-  }
 
   private fun parseEndFileReason(data: MPVNode): EndFileReason {
     val reasonNode = data["reason"]

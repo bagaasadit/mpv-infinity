@@ -45,37 +45,52 @@ object SubtitleArchiveExtractor {
     preferredEpisode: Int?,
   ): ExtractedSubtitle? {
     val preferredFileName = preferredName.normalizedFileName()
-    val candidates = mutableListOf<Candidate>()
+    var bestCandidate: Candidate? = null
+    val comparator = archiveEntryComparator<Candidate> { it.score }
+    var entryCount = 0
+    val remainingArchiveBudget = longArrayOf(MAX_TOTAL_UNCOMPRESSED_BYTES)
 
     ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
-      while (true) {
+      while (remainingArchiveBudget[0] > 0L) {
         val entry = zip.nextEntry ?: break
+        entryCount++
+        if (entryCount > MAX_ARCHIVE_ENTRIES) {
+          zip.closeEntry()
+          break
+        }
         try {
           if (entry.isDirectory || entry.name.isJunkArchiveEntry()) continue
           val extension = extensionFromName(entry.name)?.takeIf { it in subtitleExtensions } ?: continue
+          if (entry.size > MAX_SUBTITLE_BYTES || entry.size > remainingArchiveBudget[0]) continue
           val fileName = entry.name.archiveFileName()
-          val payload = zip.readBytesBounded(MAX_SUBTITLE_BYTES) ?: continue
+          val payload = zip.readBytesBounded(MAX_SUBTITLE_BYTES, remainingArchiveBudget) ?: continue
           if (payload.isEmpty()) continue
 
-          candidates +=
+          val score =
+            archiveEntryScore(
+              fileName,
+              extension,
+              payload.size.toLong(),
+              preferredFileName,
+              preferredEpisode,
+            )
+          if (preferredEpisode != null && !score.preferredEpisodeMatch) continue
+
+          val candidate =
             Candidate(
               subtitle = ExtractedSubtitle(payload, extension, fileName),
-              score =
-                archiveEntryScore(
-                  fileName,
-                  extension,
-                  payload.size.toLong(),
-                  preferredFileName,
-                  preferredEpisode,
-                ),
+              score = score,
             )
+          if (bestCandidate == null || comparator.compare(candidate, bestCandidate) < 0) {
+            bestCandidate = candidate
+          }
         } finally {
           zip.closeEntry()
         }
       }
     }
 
-    return selectBest(candidates, preferredEpisode)?.subtitle
+    return bestCandidate?.subtitle
   }
 
   fun extensionFromName(value: String?): String? =
@@ -142,19 +157,6 @@ object SubtitleArchiveExtractor {
       size = size,
     )
 
-  private fun selectBest(
-    candidates: List<Candidate>,
-    preferredEpisode: Int?,
-  ): Candidate? {
-    val eligible =
-      if (preferredEpisode != null) {
-        candidates.filter { it.score.preferredEpisodeMatch }
-      } else {
-        candidates
-      }
-    return eligible.minWithOrNull(archiveEntryComparator { it.score })
-  }
-
   private fun <T> archiveEntryComparator(score: (T) -> ArchiveEntryScore): Comparator<T> =
     compareBy<T> { !score(it).preferredEpisodeMatch }
       .thenBy { !score(it).preferredNameMatch }
@@ -164,12 +166,21 @@ object SubtitleArchiveExtractor {
   private fun ByteArray.startsWith(prefix: ByteArray): Boolean =
     size >= prefix.size && prefix.indices.all { index -> this[index] == prefix[index] }
 
-  private fun java.io.InputStream.readBytesBounded(maxBytes: Int): ByteArray? {
-    val output = BoundedByteArrayOutputStream(maxBytes)
-    return runCatching {
+  private fun java.io.InputStream.readBytesBounded(
+    maxBytes: Int,
+    remainingArchiveBudget: LongArray,
+  ): ByteArray? {
+    val cap = minOf(maxBytes.toLong(), remainingArchiveBudget[0]).toInt()
+    if (cap <= 0) return null
+    val output = BoundedByteArrayOutputStream(cap)
+    return try {
       copyTo(output)
       output.toByteArray()
-    }.getOrNull()
+    } catch (_: Exception) {
+      null
+    } finally {
+      remainingArchiveBudget[0] = (remainingArchiveBudget[0] - output.bytesWritten).coerceAtLeast(0L)
+    }
   }
 
   private fun String.episodeNumbers(): Set<Int> {
@@ -212,10 +223,13 @@ object SubtitleArchiveExtractor {
     private val maxBytes: Int,
   ) : OutputStream() {
     private val delegate = ByteArrayOutputStream()
+    var bytesWritten: Long = 0L
+      private set
 
     override fun write(value: Int) {
       ensureCapacity(1)
       delegate.write(value)
+      bytesWritten += 1L
     }
 
     override fun write(
@@ -225,17 +239,21 @@ object SubtitleArchiveExtractor {
     ) {
       ensureCapacity(length)
       delegate.write(buffer, offset, length)
+      bytesWritten += length.toLong()
     }
 
     fun toByteArray(): ByteArray = delegate.toByteArray()
 
     private fun ensureCapacity(additionalBytes: Int) {
       if (additionalBytes < 0 || delegate.size().toLong() + additionalBytes > maxBytes) {
+        bytesWritten += additionalBytes.coerceAtLeast(0).toLong()
         throw IOException("Subtitle archive entry exceeds $maxBytes bytes")
       }
     }
   }
 
-  private const val MAX_SUBTITLE_BYTES = 32 * 1024 * 1024
+  private const val MAX_SUBTITLE_BYTES = 16 * 1024 * 1024
   private const val MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+  private const val MAX_TOTAL_UNCOMPRESSED_BYTES = 64L * 1024L * 1024L
+  private const val MAX_ARCHIVE_ENTRIES = 256
 }

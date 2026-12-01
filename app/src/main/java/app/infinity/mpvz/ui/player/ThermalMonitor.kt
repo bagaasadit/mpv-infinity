@@ -48,7 +48,12 @@ object ThermalMonitor {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return 1.0f
     return try {
       val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-      pm.getThermalHeadroom(FORECAST_SECONDS).coerceIn(0f, 1f)
+      // PowerManager.getThermalHeadroom() returns 0.0 when cool, ~0.85 when light throttling
+      // begins, >=1.0 at severe/critical thermal limits, and NaN when unsupported/rate-limited.
+      // Convert to remaining thermal headroom in [0f, 1f] (1.0 = cool, 0.0 = severe limit).
+      val raw = pm.getThermalHeadroom(FORECAST_SECONDS)
+      if (!raw.isFinite() || raw <= 0f) return 1.0f
+      (1.0f - raw).coerceIn(0f, 1f)
     } catch (e: Exception) {
       Log.w(TAG, "Thermal headroom unavailable: ${e.message}")
       1.0f
@@ -56,39 +61,34 @@ object ThermalMonitor {
   }
 
   /**
-   * Maps [headroom] to a capped ambient-shader sample budget.
+   * Maps remaining thermal [headroom] (`1.0f` = cool, `0.0f` = severe limit) to a capped
+   * ambient-shader sample budget.
    *
-   * The caps are tuned so that under thermal pressure the GPU completes each
-   * frame well within the display's vsync budget, avoiding thermal runaway:
-   *
-   * | Headroom  | Severity | Max budget |
-   * |-----------|----------|------------|
-   * | ≥ 0.80    | None     | uncapped   |
-   * | 0.60–0.80 | Mild     | 12         |
-   * | 0.40–0.60 | Moderate | 8          |
-   * | < 0.40    | Severe   | 4 (Eco)    |
-   *
-   * @param baselineBudget The sample budget configured by the user (e.g. 24).
-   * @param headroom The current thermal headroom from [getHeadroom].
-   * @return The effective budget to use, always ≤ [baselineBudget].
+   * | Remaining | Raw API  | Severity | Max budget |
+   * |-----------|----------|----------|------------|
+   * | >= 0.30   | <= 0.70  | Cool     | uncapped   |
+   * | 0.20–0.30 | 0.70–0.80| Mild     | 12         |
+   * | 0.10–0.20 | 0.80–0.90| Moderate | 8          |
+   * | < 0.10    | >= 0.90  | Severe   | 4 (Eco)    |
    */
   fun clampAmbientSampleBudget(
     baselineBudget: Int,
     headroom: Float,
   ): Int =
-    when {
-      headroom < 0.40f -> baselineBudget.coerceAtMost(4)
-      headroom < 0.60f -> baselineBudget.coerceAtMost(8)
-      headroom < 0.80f -> baselineBudget.coerceAtMost(12)
-      else -> baselineBudget
+    if (!headroom.isFinite()) {
+      baselineBudget
+    } else {
+      when {
+        headroom < 0.10f -> baselineBudget.coerceAtMost(4)
+        headroom < 0.20f -> baselineBudget.coerceAtMost(8)
+        headroom < 0.30f -> baselineBudget.coerceAtMost(12)
+        else -> baselineBudget
+      }
     }
 
   /**
-   * Returns **true** when the device's thermal state is severe enough that
-   * Anime4K should be reduced or disabled to avoid worsening throttling.
-   *
-   * Anime4K requires significant GPU shader compute (especially in HQ/UHQ
-   * modes) and is one of the largest contributors to thermal load.
+   * Returns **true** when the device's remaining thermal headroom is severe enough (`< 0.10f`,
+   * i.e. Android `getThermalHeadroom >= 0.90f`) that Anime4K should be reduced or disabled.
    */
-  fun shouldThrottleAnime4K(headroom: Float): Boolean = headroom < 0.40f
+  fun shouldThrottleAnime4K(headroom: Float): Boolean = headroom.isFinite() && headroom < 0.10f
 }

@@ -5,6 +5,8 @@ on:
     branches:
       - main
       - master
+      - mpvzero-ultralight
+      - fix/production-readiness
       - fix/native-local-direct-source-4ef92fe
   pull_request:
   workflow_dispatch:
@@ -30,7 +32,7 @@ concurrency:
 
 env:
   SELECTED_FLAVOR: ${{ inputs.build_flavor || 'standard' }}
-  ARM64_ONLY: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/fix/native-local-direct-source-4ef92fe' }}
+  ARM64_ONLY: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/fix/production-readiness' || github.ref == 'refs/heads/fix/native-local-direct-source-4ef92fe' }}
 
 jobs:
   build:
@@ -89,23 +91,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gradle_abi_args=()
+          gradle_abi_args=(-PtargetAbi=arm64-v8a,armeabi-v7a,x86,x86_64)
           if [[ "$ARM64_ONLY" == "true" ]]; then gradle_abi_args=(-PtargetAbi=arm64-v8a); fi
           if [[ "$SELECTED_FLAVOR" == "all" || "$SELECTED_FLAVOR" == "dual" || "$SELECTED_FLAVOR" == "standard" ]]; then
             ./gradlew assembleStandardRelease "${gradle_abi_args[@]}" --stacktrace --no-daemon --max-workers=2
           fi
           if [[ "$SELECTED_FLAVOR" == "all" || "$SELECTED_FLAVOR" == "dual" || "$SELECTED_FLAVOR" == "fongmi" ]]; then
-            ./gradlew assembleFongmiRelease --stacktrace --no-daemon --max-workers=2
+            ./gradlew assembleFongmiRelease -PtargetAbi=arm64-v8a,armeabi-v7a,x86,x86_64 --stacktrace --no-daemon --max-workers=2
           fi
           if [[ "$SELECTED_FLAVOR" == "all" || "$SELECTED_FLAVOR" == "no_vulkan" ]]; then
-            ./gradlew assembleNoVulkanRelease --stacktrace --no-daemon --max-workers=2
+            ./gradlew assembleNoVulkanRelease -PtargetAbi=arm64-v8a,armeabi-v7a,x86,x86_64 --stacktrace --no-daemon --max-workers=2
           fi
 
       - name: Sign APKs when signing secrets are available
         shell: bash
         run: |
           set -euo pipefail
-          apksigner="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          apksigner="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1)"
 
           test -x "$apksigner"
 
@@ -163,6 +165,12 @@ jobs:
               "$flavor_dir/app-${flavor}-universal-release-unsigned.apk" \
               "$flavor_dir/app-${flavor}-universal-release.apk" \
               "$flavor universal release"
+            if [[ -f "$flavor_dir/app-${flavor}-arm64-v8a-release-unsigned.apk" ]]; then
+              sign_apk \
+                "$flavor_dir/app-${flavor}-arm64-v8a-release-unsigned.apk" \
+                "$flavor_dir/app-${flavor}-arm64-v8a-release.apk" \
+                "$flavor arm64-v8a release"
+            fi
           fi
 
           if [[ "$SELECTED_FLAVOR" == "all" || "$SELECTED_FLAVOR" == "no_vulkan" ]]; then
@@ -173,6 +181,12 @@ jobs:
               "$flavor_dir/app-${flavor}-universal-release-unsigned.apk" \
               "$flavor_dir/app-${flavor}-universal-release.apk" \
               "non-Vulkan universal release"
+            if [[ -f "$flavor_dir/app-${flavor}-arm64-v8a-release-unsigned.apk" ]]; then
+              sign_apk \
+                "$flavor_dir/app-${flavor}-arm64-v8a-release-unsigned.apk" \
+                "$flavor_dir/app-${flavor}-arm64-v8a-release.apk" \
+                "non-Vulkan arm64-v8a release"
+            fi
           fi
 
       - name: Verify expected flavor outputs
@@ -197,7 +211,7 @@ jobs:
               echo "No universal release APK found for $flavor"
               exit 1
             fi
-            if find "$flavor_dir" -maxdepth 1 -type f -name "app-${flavor}-*-release*.apk" ! -name "app-${flavor}-universal-release*.apk" | grep -q .; then
+            if find "$flavor_dir" -maxdepth 1 -type f -name "app-${flavor}-*-release*.apk" ! -name "app-${flavor}-universal-release*.apk" ! -name "app-${flavor}-arm64-v8a-release*.apk" | grep -q .; then
               echo "$flavor produced an unexpected ABI-specific APK"
               find "$flavor_dir" -maxdepth 1 -type f -name '*.apk' -print
               exit 1
@@ -211,7 +225,7 @@ jobs:
               echo "No universal non-Vulkan release APK found"
               exit 1
             fi
-            if find "$flavor_dir" -maxdepth 1 -type f -name "app-${flavor}-*-release*.apk" ! -name "app-${flavor}-universal-release*.apk" | grep -q .; then
+            if find "$flavor_dir" -maxdepth 1 -type f -name "app-${flavor}-*-release*.apk" ! -name "app-${flavor}-universal-release*.apk" ! -name "app-${flavor}-arm64-v8a-release*.apk" | grep -q .; then
               echo "The non-Vulkan flavor produced an unexpected ABI-specific APK"
               find "$flavor_dir" -maxdepth 1 -type f -name '*.apk' -print
               exit 1
