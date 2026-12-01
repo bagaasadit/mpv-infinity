@@ -866,6 +866,15 @@ internal class OffHeapStreamSession(
             slabMap[globalSlab] = reused
             continue
           }
+
+          // 2. Grow up to configured ring capacity before evicting valid back-window history.
+          if (slabMap.size < slabCount) {
+            needAllocSlot = globalSlab
+            forwardAheadForGuard = (writePos - readPos).coerceAtLeast(0L)
+            break
+          }
+
+          // 3. Ring is at capacity: recycle the oldest slab behind keepStart.
           val evictableBackKey =
             slabMap.keys
               .filter { key ->
@@ -876,12 +885,6 @@ internal class OffHeapStreamSession(
             windowStart = maxOf(windowStart, (evictableBackKey + 1L) * slabSizeBytes)
             slabMap[globalSlab] = reused
             continue
-          }
-
-          if (slabMap.size < slabCount) {
-            needAllocSlot = globalSlab
-            forwardAheadForGuard = (writePos - readPos).coerceAtLeast(0L)
-            break
           }
 
           try {
